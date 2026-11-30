@@ -33,8 +33,11 @@ profile".
 ## Step 1 — resolve the scope
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/review/review-scope.mjs" $ARGUMENTS
+node "${CLAUDE_PLUGIN_ROOT}/scripts/review/review-scope.mjs" [<baseBranch>] [--save] [--fetch]
 ```
+
+Pass only a base branch and the flags from `$ARGUMENTS`; anything else in it is an instruction to
+you, not an argument of the script.
 
 The script prints, per repo: base branch + how it was resolved, merge-base,
 commits, and the diffstat. Base resolution order:

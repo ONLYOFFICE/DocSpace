@@ -41,8 +41,12 @@ this skill, and wherever it is more specific than this file, it wins. Its sectio
 | **Do not report** | the repo's known noise |
 | **Hand-over extras** | lines the repo adds to the Hand-over block |
 
-**No profile:** the scan is `node "${CLAUDE_PLUGIN_ROOT}/scripts/review/review-scope.mjs" --diff`
-plus `git diff --check <merge-base>`; lens A takes every `.claude/rules/*.md` whose `paths:` match a
+The plugin's scope script is `node "${CLAUDE_PLUGIN_ROOT}/scripts/review/review-scope.mjs"` — a
+profile is read as a plain file, so it calls it "the plugin's scope script" and this line gives the
+path.
+
+**No profile:** the scan is the plugin's scope script with `--diff`, plus
+`git diff --check <merge-base>`; lens A takes every `.claude/rules/*.md` whose `paths:` match a
 changed file (and those without `paths:`), one reviewer per rule or per small group; there are no
 extra lenses, no matrices beyond the ones B finds, and no gate. Say "no review-deep profile" in the
 report header — a thinner review is never mistaken for a full one.
