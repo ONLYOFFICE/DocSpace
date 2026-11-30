@@ -24,7 +24,8 @@ file, not who authored the change.
   repo's prefix when it has one (the profile's **Commit prefix**; the client uses the package or area,
   `Client:`, `Shared:`, `Login:`).
 - One change per commit; the subject names it, not the ticket. A bug fix carries the bug id the way
-  the repo's tooling reads it (`Fix Bug <ID>: …`; an e2e replay without a fix says `E2E: Bug <ID>: …`).
+  the server-side git action reads it (`Fix Bug <ID> - <EN title>`, see the repo's `fix-bug`); an
+  e2e replay without a fix says `E2E: Bug <ID>: …`, never `Fix Bug`.
 - A body only when the repo's style uses one: what the subject cannot say — why, what was left out
   and why, "not proven" with the reason for a behavioural fix without a red test.
 - Every claim in it is checked against the diff before it is pushed (`claims.md` §4): once pushed it
