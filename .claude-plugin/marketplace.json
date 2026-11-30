@@ -1,0 +1,18 @@
+{
+  "name": "docspace",
+  "owner": {
+    "name": "ONLYOFFICE",
+    "url": "https://www.onlyoffice.com"
+  },
+  "metadata": {
+    "description": "Claude Code settings shared by the DocSpace repositories (client, server, buildtools, tests)",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "docspace",
+      "source": "./plugins/docspace",
+      "description": "Shared skills, agents and hooks for every DocSpace repository. See plugins/docspace/README.md."
+    }
+  ]
+}

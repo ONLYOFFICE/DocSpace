@@ -1,0 +1,11 @@
+{
+  "name": "docspace",
+  "version": "0.1.0",
+  "description": "Shared skills, agents and hooks for every DocSpace repository: branch review (quick and multi-agent), onboarding pages, writing rules, docs sync, Bugzilla tools and OpenSpec workflows. Repo-specific parts come from each repo's .claude/profiles/.",
+  "author": {
+    "name": "ONLYOFFICE",
+    "url": "https://www.onlyoffice.com"
+  },
+  "license": "AGPL-3.0-only",
+  "keywords": ["docspace", "review", "onboarding", "writing", "bugzilla", "openspec"]
+}

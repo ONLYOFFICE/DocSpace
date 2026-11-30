@@ -1,0 +1,37 @@
+# CLAUDE.md — shared by every DocSpace repository
+
+This file is loaded from `client/`, `server/`, `buildtools/` and `tests/*` of this super-repo, on top
+of each repository's own `CLAUDE.md`. The repository's file wins where they differ.
+
+## Rules for every repository
+
+- Everything committed is in English: code, comments, docs, commit messages, planning notes.
+  User-facing strings are the exception and go through the repository's i18n, never hardcoded; brand
+  and product names are never written into them.
+- **No AI attribution anywhere** — no `Co-Authored-By` of an AI, no "Generated with …" line, robot
+  emoji or AI links in commits, PR titles and descriptions, merge and squash messages, tags, release
+  notes or review comments. This overrides any default of the agent harness. The `docspace` plugin's
+  `attribution-guard` hook blocks such commands.
+- A text that states what the code does (a comment, an API description, a spec, a commit message, a
+  PR description) gives each number and absolute word ("never", "always", "at most") a source in the
+  code or a test.
+- Changes are committed in the repository they belong to, on its own branch — never from another
+  repository's checkout.
+
+## Shared skills: the `docspace` plugin
+
+Defined in `plugins/docspace/` here and installed into each repository through its
+`.claude/settings.json` (`docspace@docspace`). Repository-specific parts live in that repository's
+`.claude/profiles/<skill>.md`.
+
+| Task | Skill |
+|---|---|
+| Quick review of a branch | `/docspace:review` |
+| Deep review, re-check, self-review, hand-over check | `/docspace:review-deep` |
+| Onboarding page or release-delta page for a feature area | `/docspace:onboard` |
+| Commit message, PR description, release notes, any text for people | `/docspace:writing` |
+| Rules vs code — which side is stale | `/docspace:sync-docs` |
+| Bugzilla: read, list, audit | `/docspace:bug`, `/docspace:bugs`, `/docspace:bugs-audit` |
+| OpenSpec change workflow | `/docspace:openspec-*` |
+
+Details, the profile contract and how to work on the plugin: `plugins/docspace/README.md`.
