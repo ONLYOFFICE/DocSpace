@@ -57,7 +57,7 @@ Each repository declares the marketplace and enables the plugin in its committed
 {
   "extraKnownMarketplaces": {
     "docspace": {
-      "source": { "source": "git", "url": "git@git.onlyoffice.com:ONLYOFFICE/DocSpace.git" }
+      "source": { "source": "git", "url": "https://git.onlyoffice.com/ONLYOFFICE/DocSpace.git" }
     }
   },
   "enabledPlugins": {
@@ -69,6 +69,17 @@ Each repository declares the marketplace and enables the plugin in its committed
 Claude Code offers to install it when the folder is trusted; or run
 `/plugin install docspace@docspace` once per clone. `/plugin marketplace update docspace` picks up a
 new version after it is pushed.
+
+Claude Code clones the marketplace with plain `git`, without a prompt, so git must reach
+git.onlyoffice.com over HTTPS on its own: Git Credential Manager with a saved login
+(`git config --global credential.helper manager-core` on Git for Windows 2.35+, `manager` on newer
+ones; check with `git ls-remote https://git.onlyoffice.com/ONLYOFFICE/DocSpace.git HEAD`). Where it
+cannot, add the marketplace from a local checkout of the super-repo instead:
+
+```bash
+claude plugin marketplace add <path to DocSpace>
+claude plugin install docspace@docspace
+```
 
 ## Working on the plugin
 
