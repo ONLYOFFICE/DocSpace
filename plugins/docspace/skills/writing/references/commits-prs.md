@@ -14,6 +14,12 @@ harness suggests:
 When amending or squashing commits that already carry such a trailer, remove it. The plugin's
 `attribution-guard` hook blocks such a `git commit` or PR command before it runs.
 
+**The one exception: Bugzilla comments of the backlog audit.** `/docspace:bugs-audit` posts its
+decisions under the user's account and closes bugs in bulk, so `audit.mjs plan --model` ends every
+comment with "— Generated with Claude Code (<model>)". That line tells the reporter and QA that an
+automated audit made the call and that it is worth re-checking; it stays. It is the only place an
+AI is named, and it never moves into a commit, a PR or release notes.
+
 The rule is about attribution only. Files produced by real generators (OpenAPI clients, migrations,
 designer files) keep their own "auto-generated" headers — those describe the tool that produced the
 file, not who authored the change.
