@@ -34,23 +34,35 @@
 
 // PreToolUse hook: refuses a shell command that would put AI attribution into
 // a commit, a tag, a merge, git notes, a pull request, a PR or issue comment or
-// a release (writing skill, references/commits-prs.md). Only the text from the
-// writing command on is checked, so reading history or a PR body that contains
-// such a line is not blocked. Exit 2 blocks the call and shows stderr to the
-// agent; anything else lets it run.
+// a release (writing skill, references/commits-prs.md). Once the command holds
+// such a writing command, the whole command is checked, since the text may sit
+// in a variable set before it, and so is every message file the writing command
+// names. Reading commands alone are never checked. Exit 2 blocks the call and
+// shows stderr to the agent; anything else lets it run.
 
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const GIT_GLOBAL_OPTIONS = String.raw`(?:\s+(?:-C\s+(?<dir>"[^"]+"|'[^']+'|\S+)|-c\s+\S+|--[\w-]+(?:=\S+)?|-[pP]))*`;
+const QUOTED = String.raw`"[^"]*"|'[^']*'`;
+const GIT_GLOBAL_OPTIONS = String.raw`(?:\s+(?:-C\s+(?<dir>${QUOTED}|\S+)|-c\s+(?:${QUOTED}|\S+)|--[\w-]+(?:=\S+)?|-[pP]))*`;
+const END = String.raw`(?![\w-])`;
 
 const WRITES = [
   new RegExp(
-    String.raw`\bgit(?:\.exe)?${GIT_GLOBAL_OPTIONS}\s+(?:commit|merge|notes\s+(?:add|append|edit|copy)|tag(?!\s+(?:-l|--list)\b))\b`,
+    String.raw`\bgit(?:\.exe)?["']?${GIT_GLOBAL_OPTIONS}\s+(?:commit|merge|notes(?:\s+--ref(?:=|\s+)\S+)?\s+(?:add|append|edit|copy)|tag(?!\s+(?:-l|--list|--contains|--points-at)${END}))${END}`,
+    "i",
   ),
-  /\bgh(?:\.exe)?\s+(?:pr\s+(?:create|edit|comment|merge|review)|issue\s+comment|release\s+(?:create|edit))\b/,
-  /\btea(?:\.exe)?\s+(?:(?:pulls?|pr)\s+(?:create|edit|review|approve|reject|merge)|comment|releases?\s+(?:create|edit))\b/,
+  new RegExp(
+    String.raw`\bgh(?:\.exe)?\s+(?:pr\s+(?:create|edit|comment|merge|review)|issue\s+comment|release\s+(?:create|edit))${END}`,
+    "i",
+  ),
+  new RegExp(
+    String.raw`\btea(?:\.exe)?\s+(?:(?:pulls?|pr)\s+(?:create|edit|review|approve|reject|merge)|comment|releases?\s+(?:create|edit))${END}`,
+    "i",
+  ),
 ];
+
+const FILE_FLAGS = ["-F", "--file", "--body-file", "--notes-file", "--note-file"];
 
 const ATTRIBUTION = [
   /Co-Authored-By:[^\n]*(?:Claude|Anthropic|noreply@anthropic\.com|GPT|Copilot|Gemini)/i,
@@ -59,20 +71,41 @@ const ATTRIBUTION = [
   /\u{1F916}/u,
 ];
 
-const unquote = (s) => s.replace(/^["']|["']$/g, "");
+const unquote = (s) => s.replace(/"([^"]*)"|'([^']*)'/g, (whole, a, b) => a ?? b);
 
 const expandEnv = (s) =>
   s.replace(/\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|%(\w+)%/gi, (whole, a, b, c, d) => process.env[a ?? b ?? c ?? d] ?? whole);
 
-function messageFiles(text, dir) {
-  const files = [];
-  const re = /(?:^|\s)(?:-F|--file(?:=|\s+)|--body-file(?:=|\s+))\s*("[^"]+"|'[^']+'|\S+)/g;
-  for (const m of text.matchAll(re)) {
-    const file = expandEnv(unquote(m[1]));
-    if (file === "-") continue;
-    const candidates = dir ? [resolve(expandEnv(unquote(dir)), file), resolve(file)] : [resolve(file)];
-    files.push({ file, found: candidates.find((c) => existsSync(c)) });
+// The writing command alone: up to the first `;`, `|`, `&&` or line break outside quotes.
+function segment(command, start) {
+  let quote = "";
+  for (let i = start; i < command.length; i++) {
+    const c = command[i];
+    if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === ";" || c === "|" || c === "\n" || (c === "&" && command[i + 1] === "&")) return command.slice(start, i);
   }
+  return command.slice(start);
+}
+
+function messageFiles(command, write) {
+  const tokens = segment(command, write.index + write[0].length).match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? [];
+  const dir = write.groups?.dir ? expandEnv(unquote(write.groups.dir)) : "";
+  const files = [];
+  tokens.forEach((token, i) => {
+    const flag = FILE_FLAGS.find((f) => token === f || token.startsWith(`${f}=`));
+    if (!flag) return;
+    const raw = token === flag ? tokens[i + 1] : token.slice(flag.length + 1);
+    if (!raw) return;
+    const file = expandEnv(unquote(raw));
+    if (file === "-") return;
+    const candidates = dir ? [resolve(dir, file), resolve(file)] : [resolve(file)];
+    const found = candidates.find((c) => existsSync(c));
+    // A file the same command writes first carries its text in the command itself.
+    const writtenHere = !found && command.slice(0, write.index).includes(unquote(raw));
+    if (!writtenHere) files.push({ file, found });
+  });
   return files;
 }
 
@@ -96,16 +129,17 @@ try {
 const write = WRITES.map((re) => re.exec(command)).find(Boolean);
 if (!write) process.exit(0);
 
-const text = command.slice(write.index);
-const files = messageFiles(text, write.groups?.dir);
+const texts = [command];
+for (const { file, found } of messageFiles(command, write)) {
+  if (!found)
+    block(`the message file "${file}" cannot be read to check it for AI attribution - pass it as a literal path.`);
+  try {
+    texts.push(readFileSync(found, "utf8"));
+  } catch (error) {
+    block(`the message file "${file}" cannot be read to check it for AI attribution (${error.code ?? error.message}).`);
+  }
+}
 
-const unread = files.find((f) => !f.found);
-if (unread)
-  block(
-    `the message file "${unread.file}" cannot be read to check it for AI attribution - pass it as a literal path.`,
-  );
-
-const hit = ATTRIBUTION.map((re) => [text, ...files.map((f) => readFileSync(f.found, "utf8"))].join("\n").match(re)).find(
-  Boolean,
-);
-if (hit) block(`AI attribution ("${hit[0].trim()}") in a commit, tag, PR, comment or release text - remove it and run the command again.`);
+const hit = ATTRIBUTION.map((re) => texts.join("\n").match(re)).find(Boolean);
+if (hit)
+  block(`AI attribution ("${hit[0].trim()}") in a commit, tag, PR, comment or release text - remove it and run the command again.`);

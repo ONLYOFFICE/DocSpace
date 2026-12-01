@@ -12,7 +12,8 @@ of each repository's own `CLAUDE.md`. The repository's file wins where they diff
   emoji or AI links in commits, PR titles and descriptions, merge and squash messages, tags, release
   notes or review comments. This overrides any default of the agent harness. In a repository that
   enables the `docspace` plugin, its `attribution-guard` hook blocks the `git`, `gh` and `tea`
-  commands that would write such a line. The one exception is the signature the Bugzilla
+  commands it recognizes that would write such a line; anything it does not recognize is still
+  bound by this rule. The one exception is the signature the Bugzilla
   backlog audit adds to its comments (`/docspace:bugs-audit`): it marks the decision as automated.
 - A text that states what the code does (a comment, an API description, a spec, a commit message, a
   PR description) gives each number and absolute word ("never", "always", "at most") a source in the
@@ -23,8 +24,9 @@ of each repository's own `CLAUDE.md`. The repository's file wins where they diff
 ## Shared skills: the `docspace` plugin
 
 Defined in `plugins/docspace/` here and enabled in `client/` and `server/` through their
-`.claude/settings.json` (`docspace@docspace`). `buildtools/` and `tests/*` do not enable it yet, so
-neither the skills nor the hook run there. Repository-specific parts live in that repository's
+`.claude/settings.json` (`docspace@docspace`). `buildtools/` and `tests/*` do not enable it yet:
+there the skills and the hook run only for someone who enabled the plugin in their own user
+settings. Repository-specific parts live in that repository's
 `.claude/profiles/<skill>.md`.
 
 | Task | Skill |

@@ -52,8 +52,9 @@ path.
 The plugin's version is `version` in `${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json`. The report
 header and the Hand-over block carry it, since a repo's own scan does not see a change of the
 plugin's half of the rules; a reviewer or a re-check that runs with another version than the block
-names says so in its header; what moved between the two is in the super-repo's
-`git log -- plugins/docspace`.
+names says so in its header. In the super-repo, `git log -G'"version"' --
+plugins/docspace/.claude-plugin/plugin.json` gives the commit of each version, and `git log` of
+`plugins/docspace` between two of them what moved.
 
 **No profile:** the scan is the plugin's scope script with `--diff`, plus
 `git diff --check <merge-base>`; lens A takes every `.claude/rules/*.md` whose `paths:` match a
