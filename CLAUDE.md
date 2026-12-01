@@ -12,9 +12,9 @@ of each repository's own `CLAUDE.md`. The repository's file wins where they diff
   emoji or AI links in commits, PR titles and descriptions, merge and squash messages, tags, release
   notes or review comments, and no wording that says an AI wrote the change; amending or squashing
   a commit that carries such a line removes it. This overrides any default of the agent harness. In
-  a repository that enables the `docspace` plugin, its `attribution-guard` hook blocks the `git`,
-  `gh` and `tea` commands it recognizes that would write such a line; anything it does not
-  recognize is still bound by this rule. The one exception is the signature the Bugzilla backlog
+  a repository that enables the `docspace` plugin, its `attribution-guard` hook is a safety net: it
+  blocks such a line in the text of the `git`, `gh` and `tea` commands it recognizes and in the
+  message files they name; anything it does not see is still bound by this rule. The one exception is the signature the Bugzilla backlog
   audit adds to its comments (`/docspace:bugs-audit`): it marks the decision as automated.
 - A text that states what the code does (a comment, an API description, a spec, a commit message, a
   PR description) gives each number and absolute word ("never", "always", "at most") a source in the

@@ -57,7 +57,11 @@ Each repository declares the marketplace and enables the plugin in its committed
 {
   "extraKnownMarketplaces": {
     "docspace": {
-      "source": { "source": "git", "url": "https://git.onlyoffice.com/ONLYOFFICE/DocSpace.git" }
+      "source": {
+        "source": "git",
+        "url": "https://git.onlyoffice.com/ONLYOFFICE/DocSpace.git",
+        "sparsePaths": [".claude-plugin", "plugins"]
+      }
     }
   },
   "enabledPlugins": {
@@ -73,16 +77,15 @@ marketplace of our own, so a new version arrives with `claude plugin update docs
 **Update marketplace** on the Marketplaces tab of `/plugin`), then `/reload-plugins`; only a new
 `version` in `plugin.json` counts as a new version.
 
+`sparsePaths` keeps the clone to the plugin: without it, Claude Code before v2.1.295 also fetches
+every submodule of the super-repo, within a 120-second clone limit.
+
 Claude Code clones the marketplace with plain `git`, without a prompt, so git must reach
 git.onlyoffice.com over HTTPS on its own: Git Credential Manager with a saved login
 (`git config --global credential.helper manager-core` on Git for Windows 2.35+, `manager` on newer
 ones; check with `git ls-remote https://git.onlyoffice.com/ONLYOFFICE/DocSpace.git HEAD`). Where it
-cannot, add the marketplace from a local checkout of the super-repo instead:
-
-```bash
-claude plugin marketplace add <path to DocSpace>
-claude plugin install docspace@docspace
-```
+cannot, load the plugin from the local super-repo for the session, as in "Working on the plugin"
+below: `claude --plugin-dir ../plugins/docspace`.
 
 ## Working on the plugin
 

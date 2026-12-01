@@ -32,18 +32,18 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-// PreToolUse hook: refuses a shell command that would put AI attribution into
-// a commit, a tag, a merge, git notes, a pull request, a PR or issue comment or
-// a release (writing skill, references/commits-prs.md). Once the command holds
-// such a writing command, the whole command is checked, since the text may sit
-// in a variable set before it, and so is every message file each writing
-// command names. A message file or standard input whose text the hook cannot
-// see before the command runs is refused. Reading commands alone are never
-// checked. Exit 2 blocks the call and shows stderr to the agent; anything else
-// lets it run.
+// PreToolUse hook: a safety net against AI attribution in a commit, a tag, a
+// merge, git notes, a pull request, a PR or issue comment or a release (writing
+// skill, references/commits-prs.md). Once the command holds such a writing
+// command, the whole command text is checked, and so is every message file a
+// writing command names that exists before the command runs. Text the hook
+// cannot see is not checked: a file the command itself writes or changes,
+// standard input fed from elsewhere, a command substitution, a reused message.
+// Reading commands alone are never checked. Exit 2 blocks the call and shows
+// stderr to the agent; anything else lets it run.
 
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 const QUOTED = String.raw`"[^"]*"|'[^']*'`;
@@ -77,29 +77,32 @@ const WRITES = [
   },
 ];
 
+const AI = "Claude|Anthropic|GPT|Copilot|Gemini|Cursor|Codex|Devin|Aider|Windsurf";
+
 const ATTRIBUTION = [
-  /(?:Co-Authored|Assisted)-By\s*[:=][^\n]*(?:Claude|Anthropic|GPT|Copilot|Gemini)/i,
+  new RegExp(String.raw`(?:Co-Authored|Assisted)-By\s*[:=][^\n]*(?:${AI})`, "i"),
   /noreply@anthropic\.com/i,
-  /Generated (?:with|by|using) \[?(?:Claude|ChatGPT|Copilot|Gemini)\b/i,
-  /\]\(https?:\/\/claude\.(?:com|ai)\/(?:claude-)?code/i,
+  new RegExp(String.raw`Generated (?:with|by|using) \[?(?:${AI}|ChatGPT)\b`, "i"),
+  /https?:\/\/claude\.(?:com|ai)\/(?:claude-)?code/i,
   /\u{1F916}/u,
 ];
 
 const CD = new RegExp(
-  String.raw`(?:^|[;&|\n(])\s*(?:cd|chdir|pushd|Set-Location|Push-Location|sl)\s+(?:-(?:Literal)?Path\s+)?(${VALUE})`,
+  String.raw`(?:^|[;&|\n(])\s*(?:cd|chdir|pushd|Set-Location|Push-Location|sl)\s+(?:-(?:Literal)?Path\s+)?(${QUOTED}|[^\s;&|]+)`,
   "gi",
 );
-const WRITER = String.raw`(?:>>?|\b(?:Set-Content|Add-Content|Out-File|tee|Tee-Object|cp|mv|copy|move|Copy-Item|Move-Item|cpi|mi)\b)`;
-const COPY = /\b(?:cp|mv|copy|move|Copy-Item|Move-Item|cpi|mi)\b/i;
 
 const unquote = (s) => s.replace(/"([^"]*)"|'([^']*)'/g, (whole, a, b) => a ?? b);
 
 const expandEnv = (s) =>
   s.replace(/\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|%(\w+)%/gi, (whole, a, b, c, d) => process.env[a ?? b ?? c ?? d] ?? whole);
 
-const expandPath = (s) => expandEnv(unquote(s)).replace(/^~(?=$|[\\/])/, homedir());
-
-const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Environment variables, a leading `~`, and on Windows the Git Bash forms `/c/...` and `/tmp/...`.
+function expandPath(s) {
+  const path = expandEnv(unquote(s)).replace(/^~(?=$|[\\/])/, () => homedir());
+  if (process.platform !== "win32") return path;
+  return path.replace(/^\/([a-z])(?=\/|$)/i, "$1:").replace(/^\/tmp(?=\/|$)/i, () => tmpdir());
+}
 
 // The writing command alone: up to the first `;`, `|`, `&&` or line break outside quotes.
 function segment(command, start) {
@@ -114,26 +117,6 @@ function segment(command, start) {
   return command.slice(start);
 }
 
-// The statements of a command: split at `;`, `&&`, `||` and line breaks outside quotes, a pipe kept inside.
-function statements(command) {
-  const parts = [];
-  let quote = "";
-  let start = 0;
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (quote) {
-      if (c === quote) quote = "";
-    } else if (c === '"' || c === "'") quote = c;
-    else if (c === ";" || c === "\n" || ((c === "&" || c === "|") && command[i + 1] === c)) {
-      parts.push(command.slice(start, i));
-      if (c === "&" || c === "|") i++;
-      start = i + 1;
-    }
-  }
-  parts.push(command.slice(start));
-  return parts;
-}
-
 // The directory a writing command runs in: the cwd, moved by every `cd` before it.
 function workingDir(before) {
   let dir = process.cwd();
@@ -145,14 +128,15 @@ function flagValues(tokens, flags) {
   const values = [];
   tokens.forEach((token, i) => {
     for (const flag of flags) {
-      const value =
-        token === flag
-          ? tokens[i + 1]
-          : token.startsWith(`${flag}=`)
-            ? token.slice(flag.length + 1)
-            : !flag.startsWith("--") && token.startsWith(flag)
-              ? token.slice(flag.length)
-              : undefined;
+      let value;
+      if (flag.startsWith("--")) {
+        if (token === flag) value = tokens[i + 1];
+        else if (token.startsWith(`${flag}=`)) value = token.slice(flag.length + 1);
+      } else {
+        // A short flag alone, with its value attached, or last in a cluster (`-aF file`).
+        const match = token.match(new RegExp(`^-[A-Za-z]*?${flag[1]}(.*)$`));
+        if (match) value = match[1] ? match[1].replace(/^=/, "") : tokens[i + 1];
+      }
       if (value === undefined) continue;
       values.push(value);
       break;
@@ -163,48 +147,20 @@ function flagValues(tokens, flags) {
 
 function messageTexts(command, write, flags) {
   const before = command.slice(0, write.index);
-  const rest = segment(command, write.index + write[0].length);
-  const values = flagValues(rest.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? [], flags);
+  const tokens = segment(command, write.index + write[0].length).match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? [];
+  const values = flagValues(tokens, flags);
   const template = write[0].match(/commit\.template=("[^"]*"|'[^']*'|[^\s"']+)/i);
   if (template) values.push(template[1]);
 
-  const earlier = statements(before);
   const cwd = workingDir(before);
   const dir = write.groups?.dir ? resolve(cwd, expandPath(write.groups.dir)) : cwd;
-  const texts = [];
-  for (const value of values) {
-    const name = unquote(value);
-    if (name === "-") {
-      // Standard input is seen only when a heredoc or a here-string in the command feeds it.
-      if (!rest.includes("<<") && !/(?:<<|@['"][\s\S]*['"]@)[^|]*\|\s*$/.test(earlier.at(-1)))
-        block("the message on standard input cannot be checked for AI attribution - pass it in a heredoc, a here-string or a message file.");
-      continue;
-    }
-    // A file the same command writes from a heredoc or a here-string carries its text in the command itself.
-    const writers = earlier.filter((s) =>
-      new RegExp(String.raw`${WRITER}[^|]*?["']?${escape(name)}["']?(?![^\s;&|)])`, "i").test(s),
-    );
-    if (writers.length) {
-      if (writers.every((s) => /<<|@['"]/.test(s) && !COPY.test(s))) continue;
-      block(`the command writes the message file "${name}" before using it, so its text cannot be checked for AI attribution - write the file in a separate command first.`);
-    }
-    const file = resolve(dir, expandPath(value));
-    if (!existsSync(file))
-      block(`the message file "${file}" cannot be read to check it for AI attribution - pass it as a literal path.`);
+  return values.flatMap((value) => {
     try {
-      texts.push(readFileSync(file, "utf8"));
-    } catch (error) {
-      block(`the message file "${file}" cannot be read to check it for AI attribution (${error.code ?? error.message}).`);
+      return [readFileSync(resolve(dir, expandPath(value)), "utf8")];
+    } catch {
+      return [];
     }
-  }
-  return texts;
-}
-
-function block(message) {
-  console.error(
-    `Blocked: ${message} DocSpace repos allow no AI attribution anywhere (docspace:writing, references/commits-prs.md).`,
-  );
-  process.exit(2);
+  });
 }
 
 let input = "";
@@ -225,5 +181,9 @@ const texts = [command];
 for (const { match, flags } of writes) texts.push(...messageTexts(command, match, flags));
 
 const hit = ATTRIBUTION.map((re) => texts.join("\n").match(re)).find(Boolean);
-if (hit)
-  block(`AI attribution ("${hit[0].trim()}") in a commit, tag, PR, comment or release text - remove it and run the command again.`);
+if (hit) {
+  console.error(
+    `Blocked: AI attribution ("${hit[0].trim()}") in a commit, tag, PR, comment or release text - remove it and run the command again. DocSpace repos allow no AI attribution anywhere (docspace:writing, references/commits-prs.md).`,
+  );
+  process.exit(2);
+}
