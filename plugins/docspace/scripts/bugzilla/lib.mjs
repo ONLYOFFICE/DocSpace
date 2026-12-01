@@ -40,6 +40,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Where these scripts sit: the plugin cache, or a DocSpace checkout under --plugin-dir.
+export const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 // The plugin is installed into a cache that every update replaces, so the
 // personal config and the audit runs live in the user's home instead.
@@ -59,7 +63,7 @@ function loadConfig() {
 // `client` folder of the super-repo above the working directory, wherever in
 // it the session started (client, server, buildtools).
 export function findClientRoot() {
-  if (process.env.BZ_CLIENT_ROOT) return path.resolve(process.env.BZ_CLIENT_ROOT);
+  if (process.env.DOCSPACE_CLIENT_ROOT) return path.resolve(process.env.DOCSPACE_CLIENT_ROOT);
   for (let dir = process.cwd(); ; dir = path.dirname(dir)) {
     if (existsSync(path.join(dir, "client", ".git"))) return path.join(dir, "client");
     if (path.dirname(dir) === dir) return process.cwd();
@@ -115,7 +119,7 @@ export const ATTACH_DIR =
   path.join(os.homedir(), ".cache", "docspace-bugzilla", "attachments");
 
 export const SETUP_HINT =
-  `Not configured. Copy config.example.json -> ${CONFIG_FILE} ` +
+  `Not configured. Copy ${path.join(SCRIPTS_DIR, "config.example.json")} -> ${CONFIG_FILE} ` +
   "and set host + assigned, then add your key to Keychain:\n" +
   `  security add-generic-password -s ${KEYCHAIN_SERVICE} -a "$USER" -w '<key>'\n` +
   "(Windows / Linux: set the BZ_API_KEY environment variable instead.)";

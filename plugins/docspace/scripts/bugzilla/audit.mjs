@@ -52,6 +52,7 @@ import {
   DATA_DIR,
   FRONT_TEAM,
   HOST,
+  SCRIPTS_DIR,
   TEST_PORTAL,
   bugLink,
   bzGet,
@@ -1162,7 +1163,7 @@ function cmdReport(args) {
 
 const USAGE = `Bugzilla backlog audit (run from any DocSpace repo)
 
-  node \${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs <command> [flags]
+  node "${path.join(SCRIPTS_DIR, "audit.mjs")}" <command> [flags]
 
 Commands (only "apply --confirm" writes to Bugzilla):
   fields        field values of this instance and the product components

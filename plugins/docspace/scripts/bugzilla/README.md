@@ -11,13 +11,18 @@ folder, outside every repository.
 - `audit.mjs` — backlog audit. The **only** code that writes to Bugzilla, and
   only through `apply --confirm` after a reviewed dry-run.
 
+`<scripts>` below is this folder. The skills give its path; in a terminal it is
+`~/.claude/plugins/cache/docspace/docspace/<version>/scripts/bugzilla` of the
+installed plugin, or `plugins/docspace/scripts/bugzilla` of a DocSpace
+checkout. The "Not configured" message and the audit's usage print it too.
+
 ## One-time setup (per person)
 
 1. Copy the config template and fill in your values:
 
    ```bash
    mkdir -p ~/.config/docspace-bugzilla
-   cp "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/config.example.json" ~/.config/docspace-bugzilla/config.local.json
+   cp "<scripts>/config.example.json" ~/.config/docspace-bugzilla/config.local.json
    ```
 
    `BZ_HOME` moves the whole folder (config and audit runs) elsewhere. A
@@ -54,9 +59,9 @@ Env vars override the config file: `BZ_HOST`, `BZ_ASSIGNED`,
 ## Usage
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/bz.mjs"                        # your open bugs
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/bz.mjs" --component API --limit 10
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/bz.mjs" --show 82726 --dump-attachments
+node "<scripts>/bz.mjs"                        # your open bugs
+node "<scripts>/bz.mjs" --component API --limit 10
+node "<scripts>/bz.mjs" --show 82726 --dump-attachments
 ```
 
 Or via the slash commands: `/docspace:bugs`, `/docspace:bug <id>`, and the
@@ -65,13 +70,13 @@ repo's own `/fix-bug <id>`.
 ### Backlog audit
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs"                              # usage + examples
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs" fields                       # instance values + components
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs" export --components Files,Rooms --sample 20 --name pilot
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs" plan --model "Claude Opus 5.5" # dry-run preview of every change
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs" apply --only <id> --confirm  # writes; re-reads each bug first
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs" suggestions                  # suggestions .md
-node "${CLAUDE_PLUGIN_ROOT}/scripts/bugzilla/audit.mjs" report                       # stdout + report.md
+node "<scripts>/audit.mjs"                              # usage + examples
+node "<scripts>/audit.mjs" fields                       # instance values + components
+node "<scripts>/audit.mjs" export --components Files,Rooms --sample 20 --name pilot
+node "<scripts>/audit.mjs" plan --model "Claude Opus 5.5" # dry-run preview of every change
+node "<scripts>/audit.mjs" apply --only <id> --confirm  # writes; re-reads each bug first
+node "<scripts>/audit.mjs" suggestions                  # suggestions .md
+node "<scripts>/audit.mjs" report                       # stdout + report.md
 ```
 
 Every `export` creates a run folder `runs/<date-time>[-name]/` in
@@ -79,7 +84,7 @@ Every `export` creates a run folder `runs/<date-time>[-name]/` in
 latest run unless `--dir` points at another. Runs hold Bugzilla data (names,
 emails), so they stay outside every repository. Code and commit history are
 read from the `client` folder of the DocSpace super-repo above the working
-directory (`BZ_CLIENT_ROOT` overrides it). A run keeps `index.json`, `bugs.json`,
+directory (`DOCSPACE_CLIENT_ROOT` overrides it). A run keeps `index.json`, `bugs.json`,
 `decisions.json`, `actions.json`, `apply-log.json`, `suggestions.md` and
 `report.md`.
 

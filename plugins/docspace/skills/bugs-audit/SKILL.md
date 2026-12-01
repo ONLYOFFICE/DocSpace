@@ -50,7 +50,7 @@ comment language is the one thing to ask each run when `lang=` is not given.
 
 The client root is the `client` folder of the DocSpace super-repo above the
 working directory, whichever DocSpace repo the session started in (the script
-prints it in its usage; `BZ_CLIENT_ROOT` overrides it). Sibling repos are looked
+prints it in its usage; `DOCSPACE_CLIENT_ROOT` overrides it). Sibling repos are looked
 up in the folder that holds the `DocSpace` folder (paths below are relative to
 the client root); a missing repo only means its bugs get lower confidence,
 never a guess.
@@ -236,8 +236,10 @@ decision that would close as `fixed` with `high`, in this order:
    and asserting the expected result. Functional assertions only — no
    `toHaveScreenshot` (screenshots are valid only from the Docker image). Add
    any mock handler it needs to `packages/shared/__mocks__/handlers/`.
-3. **Run it** with `cd packages/client && pnpm exec playwright test
-   __tests__/<file>.spec.ts -g "Bug <ID>"`. It must pass. If it fails, the bug
+3. **Run it** from the client root with `cd packages/client && pnpm exec
+   playwright test __tests__/<file>.spec.ts -g "Bug <ID>"` (paths in steps 2–3
+   are relative to the client root, not to the repo the session started in).
+   It must pass. If it fails, the bug
    is still there: change the verdict to `valid`/`quickfix` and keep the spec
    out of the commit (or turn it into the fix's red test later via `/fix-bug`).
    When the fix commit is recent enough to build, also check the spec fails on
