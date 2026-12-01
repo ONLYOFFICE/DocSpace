@@ -33,7 +33,7 @@
  */
 
 // PreToolUse hook: a safety net against AI attribution in a commit, a tag, a
-// merge, git notes, a pull request, a PR or issue comment or a release (writing
+// merge, git notes, a pull request, an issue, a comment or a release (writing
 // skill, references/commits-prs.md). Once the command holds such a writing
 // command, the whole command text is checked, and so is every message file a
 // writing command names that exists before the command runs. Text the hook
@@ -49,11 +49,12 @@ import { resolve } from "node:path";
 const QUOTED = String.raw`"[^"]*"|'[^']*'`;
 // A shell word: quoted parts and plain characters glued together, as in `user.name="John Doe"`.
 const VALUE = String.raw`(?:[^\s"']|${QUOTED})+`;
+const TOKEN = new RegExp(VALUE, "g");
 const END = String.raw`(?![\w-])`;
 
 // Case-insensitive in the name and the subcommand only: git options are case-sensitive (`-c` is not `-C`).
 const ci = (word) => word.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
-const GIT_GLOBAL_OPTIONS = String.raw`(?:\s+(?:-C\s+(?<dir>${VALUE})|-c\s+${VALUE}|--(?:git-dir|work-tree|namespace|exec-path|config-env)\s+${VALUE}|--[\w-]+(?:=${VALUE})?|-[pP]))*`;
+const GIT_GLOBAL_OPTIONS = String.raw`(?:\s+(?:-C\s+${VALUE}|-c\s+${VALUE}|--(?:git-dir|work-tree|namespace|exec-path|config-env)\s+${VALUE}|--[\w-]+(?:=${VALUE})?|-[pP]))*`;
 // A tag carries a message only when annotated or signed; a listing or a lightweight tag writes none.
 const TAG_MESSAGE = String.raw`(?=[^;|&\n]*\s(?:-[A-Za-z]*[asumF]|--(?:annotate|sign|local-user|message|file))${END})`;
 
@@ -69,14 +70,14 @@ const WRITES = [
   },
   {
     re: new RegExp(
-      String.raw`\bgh(?:\.exe)?["']?\s+(?:pr\s+(?:create|edit|comment|merge|review)|issue\s+comment|release\s+(?:create|edit))${END}`,
+      String.raw`\bgh(?:\.exe)?["']?\s+(?:pr\s+(?:create|edit|comment|merge|review|close|reopen)|issue\s+(?:create|edit|comment|close|reopen)|release\s+(?:create|edit))${END}`,
       "gi",
     ),
     flags: FILE_FLAGS,
   },
   {
     re: new RegExp(
-      String.raw`\btea(?:\.exe)?["']?\s+(?:(?:pulls?|pr)\s+(?:create|edit|review|approve|reject|merge)|comment|releases?\s+(?:create|edit))${END}`,
+      String.raw`\btea(?:\.exe)?["']?\s+(?:(?:pulls?|pr)\s+(?:create|edit|review|approve|reject|merge)|issues?\s+(?:create|edit)|comment|releases?\s+(?:create|edit))${END}`,
       "gi",
     ),
     flags: FILE_FLAGS,
@@ -162,15 +163,26 @@ function flagValues(tokens, flags) {
   return values;
 }
 
+// The directory git runs in: every `-C <dir>` of the global options in order, as git folds them
+// (`-C a -C b` runs in `a/b`); a `-c` value is skipped, even one that holds `-C`.
+function gitDir(options, cwd) {
+  const tokens = options.match(TOKEN) ?? [];
+  let dir = cwd;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === "-c") i++;
+    else if (tokens[i] === "-C" && tokens[i + 1]) dir = resolve(dir, expandPath(tokens[++i]));
+  }
+  return dir;
+}
+
 function messageTexts(command, write, flags) {
   const before = command.slice(0, write.index);
-  const tokens = segment(command, write.index + write[0].length).match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? [];
+  const tokens = segment(command, write.index + write[0].length).match(TOKEN) ?? [];
   const values = flagValues(tokens, flags);
   const template = write[0].match(/commit\.template=("[^"]*"|'[^']*'|[^\s"']+)/i);
   if (template) values.push(template[1]);
 
-  const cwd = workingDir(before);
-  const dir = write.groups?.dir ? resolve(cwd, expandPath(write.groups.dir)) : cwd;
+  const dir = gitDir(write[0], workingDir(before));
   return values.flatMap((value) => {
     try {
       return [readFileSync(resolve(dir, expandPath(value)), "utf8")];

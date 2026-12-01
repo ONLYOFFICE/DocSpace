@@ -16,9 +16,9 @@ message to a file in one command, then commit with `-F <file>` in the next, sinc
 filters the line out still holds it and the hook refuses it.
 
 The plugin's `attribution-guard` hook is a safety net, not a guarantee. In the repositories where
-the plugin is installed, it blocks a shell command that holds a `git` commit, tag, merge or notes command,
-or a `gh` or `tea` PR, comment or release command, when the command text or a message file one of
-them names carries such a line. It reads a message file that exists before the command runs (a
+the plugin is installed, it blocks a shell command that holds a `git` commit, tag, merge or notes
+command, or a `gh` or `tea` PR, issue, comment or release command, when the command text or a
+message file one of them names carries such a line. It reads a message file that exists before the command runs (a
 literal path or an environment variable, taken from the `cd` or `git -C` before it). It does not
 see a file the same command writes or changes, standard input fed from a file or another command, a
 command substitution (`$(cat …)`, `Get-Content` into a variable), a reused message

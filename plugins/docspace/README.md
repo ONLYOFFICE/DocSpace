@@ -29,7 +29,7 @@ their own (submodules of this one), so a `.claude/` folder here is never seen fr
 
 | Hook | What it does |
 |---|---|
-| `attribution-guard` (PreToolUse, Bash/PowerShell) | blocks `git` commit/tag/merge/notes and `gh`/`tea` PR, comment and release commands whose text or message file carries AI attribution |
+| `attribution-guard` (PreToolUse, Bash/PowerShell) | blocks `git` commit/tag/merge/notes and `gh`/`tea` PR, issue, comment and release commands whose text or message file carries AI attribution |
 
 Scripts: `scripts/review/review-scope.mjs` (base branch and scope of a review, any repo),
 `scripts/bugzilla/*.mjs` (Bugzilla REST; setup in `scripts/bugzilla/README.md` — the personal config
