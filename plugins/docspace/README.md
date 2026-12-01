@@ -62,6 +62,7 @@ Each repository declares the marketplace and enables the plugin in its committed
       "source": {
         "source": "git",
         "url": "https://git.onlyoffice.com/ONLYOFFICE/DocSpace.git",
+        "ref": "release/v4.1.0",
         "sparsePaths": [".claude-plugin", "plugins"]
       }
     }
@@ -71,6 +72,10 @@ Each repository declares the marketplace and enables the plugin in its committed
   }
 }
 ```
+
+`ref` names the super-repo branch the plugin is taken from: without it Claude Code clones the
+default branch (`master`), which carries the plugin only once a release reaches it. Keep it on the
+release branch the repositories are on, and move it when they move to the next one.
 
 Once the folder is trusted, Claude Code clones the marketplace, but a plugin enabled only in the
 committed `.claude/settings.json` is not downloaded: each developer runs
