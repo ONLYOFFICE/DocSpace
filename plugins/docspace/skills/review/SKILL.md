@@ -17,6 +17,10 @@ Scope script (run from the repo root):
 Read `.claude/profiles/review.md` of the current repo, if it exists. It is the
 repo-specific half of this skill:
 
+- **Default** — `review-deep` when the repo's default review is the multi-agent one. Then, unless
+  the user asked for a quick or one-reviewer review in so many words, invoke the
+  `docspace:review-deep` skill with the same arguments and stop here; say in one line that this
+  repo reviews with review-deep by default and that a quick review is available on request;
 - **Checks** — the checks the diff will not show you (gate rules, headers,
   generated files, i18n, contract files), used in Step 4;
 - **Commands** — the cheap targeted commands of Step 5 (linter, type check,
