@@ -40,7 +40,7 @@ In both branches, never create the root as a side effect: do not run `openspec i
    Include the schema used for each change if available.
    Mark changes with incomplete tasks as "(In Progress)".
 
-   Always announce: "Using change: <name>" and how to override (e.g., `/opsx:verify <other>`).
+   Always announce: "Using change: <name>" and how to override (e.g., `/docspace:openspec-verify-change <other>`).
 
 2. **Check status to understand the schema**
    ```bash
