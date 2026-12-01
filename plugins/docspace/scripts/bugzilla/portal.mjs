@@ -34,7 +34,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-// Test-portal access for /bugs-audit: replay on a real DocSpace what the mocked
+// Test-portal access for /docspace:bugs-audit: replay on a real DocSpace what the mocked
 // e2e cannot. It only ever talks to the portal configured as testPortal (see
 // README.md) - never a production portal.
 //

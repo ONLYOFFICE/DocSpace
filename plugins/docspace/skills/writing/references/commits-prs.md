@@ -13,12 +13,14 @@ harness suggests:
 
 When amending or squashing commits that already carry such a trailer, remove it. The plugin's
 `attribution-guard` hook blocks a shell command that holds a `git` commit, tag, merge or notes
-command, or a `gh` or `tea` PR, comment or release command, when the command or a message file it
-names carries such a line — in the repositories that enable the plugin. A message file must be a
-path the hook can read before the command runs (a literal path or an environment variable, or a
-file the same command writes first); otherwise the hook refuses the command. It recognizes these
-commands by name only, so a text written another way (an API call, a script) is not checked: the
-rule still applies.
+command, or a `gh` or `tea` PR, comment or release command, when the command or a message file one
+of them names carries such a line — in the repositories that enable the plugin. A message file must
+be a path the hook can read before the command runs: a literal path or an environment variable,
+taken from the `cd` or `git -C` before it, or a file the same command writes from a heredoc or a
+here-string. A message on standard input must come from a heredoc or a here-string in the command.
+Otherwise the hook refuses the command. It recognizes these commands by name only and does not run
+a command substitution (`$(cat …)`, `Get-Content` into a variable), so a text that reaches the
+message another way (an API call, a script, a substitution) is not checked: the rule still applies.
 
 **The one exception: Bugzilla comments of the backlog audit.** `/docspace:bugs-audit` posts its
 decisions under the user's account and closes bugs in bulk, so `audit.mjs plan --model` ends every

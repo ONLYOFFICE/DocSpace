@@ -1229,7 +1229,7 @@ Decision extras checked by plan:
                        server -> backendTeam
 
 Setup: scripts/bugzilla/README.md of the docspace plugin (config.local.json + BZ_API_KEY).
-decisions.json is written by the /bugs-audit skill; see its SKILL.md.`;
+decisions.json is written by the /docspace:bugs-audit skill; see its SKILL.md.`;
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));

@@ -68,7 +68,7 @@ research**, with the interactive option dialog:
   the request hints at a narrower interest.
 - Skip every question the invocation or the conversation has already
   answered: a scope already named in the invocation
-  (`/onboard <subject> <narrower topic>`), an explicit
+  (`/docspace:onboard <subject> <narrower topic>`), an explicit
   "give me a file" / "just the link" — each IS the answer. Ask only
   what is genuinely open; when nothing is, ask nothing.
 - Ask every open question in ONE dialog (it takes up to four): scope,

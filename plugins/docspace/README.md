@@ -66,9 +66,12 @@ Each repository declares the marketplace and enables the plugin in its committed
 }
 ```
 
-Claude Code offers to install it when the folder is trusted; or run
-`/plugin install docspace@docspace` once per clone. `/plugin marketplace update docspace` picks up a
-new version after it is pushed.
+Once the folder is trusted, Claude Code clones the marketplace, but a plugin enabled only in the
+committed `.claude/settings.json` is not downloaded: each developer runs
+`claude plugin install docspace@docspace --scope project` once per clone. Auto-update is off for a
+marketplace of our own, so a new version arrives with `claude plugin update docspace@docspace` (or
+**Update marketplace** on the Marketplaces tab of `/plugin`), then `/reload-plugins`; only a new
+`version` in `plugin.json` counts as a new version.
 
 Claude Code clones the marketplace with plain `git`, without a prompt, so git must reach
 git.onlyoffice.com over HTTPS on its own: Git Credential Manager with a saved login

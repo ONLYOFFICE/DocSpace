@@ -51,6 +51,9 @@ function loadConfig() {
       console.error(`[review-scope] ignoring bad ${path}: ${e.message}`);
     }
   }
+  const legacy = join(process.cwd(), ".claude", "scripts", "review", "config.local.json");
+  if (existsSync(legacy))
+    console.error(`[review-scope] ${legacy} is no longer read; move its settings to .claude/review.local.json`);
   return cfg;
 }
 

@@ -36,45 +36,70 @@
 // a commit, a tag, a merge, git notes, a pull request, a PR or issue comment or
 // a release (writing skill, references/commits-prs.md). Once the command holds
 // such a writing command, the whole command is checked, since the text may sit
-// in a variable set before it, and so is every message file the writing command
-// names. Reading commands alone are never checked. Exit 2 blocks the call and
-// shows stderr to the agent; anything else lets it run.
+// in a variable set before it, and so is every message file each writing
+// command names. A message file or standard input whose text the hook cannot
+// see before the command runs is refused. Reading commands alone are never
+// checked. Exit 2 blocks the call and shows stderr to the agent; anything else
+// lets it run.
 
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 const QUOTED = String.raw`"[^"]*"|'[^']*'`;
-const GIT_GLOBAL_OPTIONS = String.raw`(?:\s+(?:-C\s+(?<dir>${QUOTED}|\S+)|-c\s+(?:${QUOTED}|\S+)|--[\w-]+(?:=\S+)?|-[pP]))*`;
+const VALUE = String.raw`(?:${QUOTED}|\S+)`;
+const GIT_GLOBAL_OPTIONS = String.raw`(?:\s+(?:-C\s+(?<dir>${VALUE})|-c\s+${VALUE}|--(?:git-dir|work-tree|namespace|exec-path|config-env)\s+${VALUE}|--[\w-]+(?:=\S+)?|-[pP]))*`;
 const END = String.raw`(?![\w-])`;
-
-const WRITES = [
-  new RegExp(
-    String.raw`\bgit(?:\.exe)?["']?${GIT_GLOBAL_OPTIONS}\s+(?:commit|merge|notes(?:\s+--ref(?:=|\s+)\S+)?\s+(?:add|append|edit|copy)|tag(?!\s+(?:-l|--list|--contains|--points-at)${END}))${END}`,
-    "i",
-  ),
-  new RegExp(
-    String.raw`\bgh(?:\.exe)?\s+(?:pr\s+(?:create|edit|comment|merge|review)|issue\s+comment|release\s+(?:create|edit))${END}`,
-    "i",
-  ),
-  new RegExp(
-    String.raw`\btea(?:\.exe)?\s+(?:(?:pulls?|pr)\s+(?:create|edit|review|approve|reject|merge)|comment|releases?\s+(?:create|edit))${END}`,
-    "i",
-  ),
-];
 
 const FILE_FLAGS = ["-F", "--file", "--body-file", "--notes-file", "--note-file"];
 
+const WRITES = [
+  {
+    re: new RegExp(
+      String.raw`\bgit(?:\.exe)?["']?${GIT_GLOBAL_OPTIONS}\s+(?:commit(?:-tree)?|merge|notes(?:\s+--ref(?:=|\s+)\S+)?\s+(?:add|append|edit|copy)|tag(?!\s+(?:-l|--list|--contains|--points-at)${END}))${END}`,
+      "gi",
+    ),
+    flags: [...FILE_FLAGS, "--template", "-t"],
+  },
+  {
+    re: new RegExp(
+      String.raw`\bgh(?:\.exe)?["']?\s+(?:pr\s+(?:create|edit|comment|merge|review)|issue\s+comment|release\s+(?:create|edit))${END}`,
+      "gi",
+    ),
+    flags: FILE_FLAGS,
+  },
+  {
+    re: new RegExp(
+      String.raw`\btea(?:\.exe)?["']?\s+(?:(?:pulls?|pr)\s+(?:create|edit|review|approve|reject|merge)|comment|releases?\s+(?:create|edit))${END}`,
+      "gi",
+    ),
+    flags: FILE_FLAGS,
+  },
+];
+
 const ATTRIBUTION = [
-  /Co-Authored-By:[^\n]*(?:Claude|Anthropic|noreply@anthropic\.com|GPT|Copilot|Gemini)/i,
-  /Generated (?:with|by) \[?(?:Claude|ChatGPT|Copilot|Gemini)\b/i,
+  /(?:Co-Authored|Assisted)-By\s*[:=][^\n]*(?:Claude|Anthropic|GPT|Copilot|Gemini)/i,
+  /noreply@anthropic\.com/i,
+  /Generated (?:with|by|using) \[?(?:Claude|ChatGPT|Copilot|Gemini)\b/i,
   /\]\(https?:\/\/claude\.(?:com|ai)\/(?:claude-)?code/i,
   /\u{1F916}/u,
 ];
+
+const CD = new RegExp(
+  String.raw`(?:^|[;&|\n(])\s*(?:cd|chdir|pushd|Set-Location|Push-Location|sl)\s+(?:-(?:Literal)?Path\s+)?(${VALUE})`,
+  "gi",
+);
+const WRITER = String.raw`(?:>>?|\b(?:Set-Content|Add-Content|Out-File|tee|Tee-Object|cp|mv|copy|move|Copy-Item|Move-Item|cpi|mi)\b)`;
+const COPY = /\b(?:cp|mv|copy|move|Copy-Item|Move-Item|cpi|mi)\b/i;
 
 const unquote = (s) => s.replace(/"([^"]*)"|'([^']*)'/g, (whole, a, b) => a ?? b);
 
 const expandEnv = (s) =>
   s.replace(/\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|%(\w+)%/gi, (whole, a, b, c, d) => process.env[a ?? b ?? c ?? d] ?? whole);
+
+const expandPath = (s) => expandEnv(unquote(s)).replace(/^~(?=$|[\\/])/, homedir());
+
+const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // The writing command alone: up to the first `;`, `|`, `&&` or line break outside quotes.
 function segment(command, start) {
@@ -89,24 +114,90 @@ function segment(command, start) {
   return command.slice(start);
 }
 
-function messageFiles(command, write) {
-  const tokens = segment(command, write.index + write[0].length).match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? [];
-  const dir = write.groups?.dir ? expandEnv(unquote(write.groups.dir)) : "";
-  const files = [];
+// The statements of a command: split at `;`, `&&`, `||` and line breaks outside quotes, a pipe kept inside.
+function statements(command) {
+  const parts = [];
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === ";" || c === "\n" || ((c === "&" || c === "|") && command[i + 1] === c)) {
+      parts.push(command.slice(start, i));
+      if (c === "&" || c === "|") i++;
+      start = i + 1;
+    }
+  }
+  parts.push(command.slice(start));
+  return parts;
+}
+
+// The directory a writing command runs in: the cwd, moved by every `cd` before it.
+function workingDir(before) {
+  let dir = process.cwd();
+  for (const match of before.matchAll(CD)) dir = resolve(dir, expandPath(match[1]));
+  return dir;
+}
+
+function flagValues(tokens, flags) {
+  const values = [];
   tokens.forEach((token, i) => {
-    const flag = FILE_FLAGS.find((f) => token === f || token.startsWith(`${f}=`));
-    if (!flag) return;
-    const raw = token === flag ? tokens[i + 1] : token.slice(flag.length + 1);
-    if (!raw) return;
-    const file = expandEnv(unquote(raw));
-    if (file === "-") return;
-    const candidates = dir ? [resolve(dir, file), resolve(file)] : [resolve(file)];
-    const found = candidates.find((c) => existsSync(c));
-    // A file the same command writes first carries its text in the command itself.
-    const writtenHere = !found && command.slice(0, write.index).includes(unquote(raw));
-    if (!writtenHere) files.push({ file, found });
+    for (const flag of flags) {
+      const value =
+        token === flag
+          ? tokens[i + 1]
+          : token.startsWith(`${flag}=`)
+            ? token.slice(flag.length + 1)
+            : !flag.startsWith("--") && token.startsWith(flag)
+              ? token.slice(flag.length)
+              : undefined;
+      if (value === undefined) continue;
+      values.push(value);
+      break;
+    }
   });
-  return files;
+  return values;
+}
+
+function messageTexts(command, write, flags) {
+  const before = command.slice(0, write.index);
+  const rest = segment(command, write.index + write[0].length);
+  const values = flagValues(rest.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? [], flags);
+  const template = write[0].match(/commit\.template=("[^"]*"|'[^']*'|[^\s"']+)/i);
+  if (template) values.push(template[1]);
+
+  const earlier = statements(before);
+  const cwd = workingDir(before);
+  const dir = write.groups?.dir ? resolve(cwd, expandPath(write.groups.dir)) : cwd;
+  const texts = [];
+  for (const value of values) {
+    const name = unquote(value);
+    if (name === "-") {
+      // Standard input is seen only when a heredoc or a here-string in the command feeds it.
+      if (!rest.includes("<<") && !/(?:<<|@['"][\s\S]*['"]@)[^|]*\|\s*$/.test(earlier.at(-1)))
+        block("the message on standard input cannot be checked for AI attribution - pass it in a heredoc, a here-string or a message file.");
+      continue;
+    }
+    // A file the same command writes from a heredoc or a here-string carries its text in the command itself.
+    const writers = earlier.filter((s) =>
+      new RegExp(String.raw`${WRITER}[^|]*?["']?${escape(name)}["']?(?![^\s;&|)])`, "i").test(s),
+    );
+    if (writers.length) {
+      if (writers.every((s) => /<<|@['"]/.test(s) && !COPY.test(s))) continue;
+      block(`the command writes the message file "${name}" before using it, so its text cannot be checked for AI attribution - write the file in a separate command first.`);
+    }
+    const file = resolve(dir, expandPath(value));
+    if (!existsSync(file))
+      block(`the message file "${file}" cannot be read to check it for AI attribution - pass it as a literal path.`);
+    try {
+      texts.push(readFileSync(file, "utf8"));
+    } catch (error) {
+      block(`the message file "${file}" cannot be read to check it for AI attribution (${error.code ?? error.message}).`);
+    }
+  }
+  return texts;
 }
 
 function block(message) {
@@ -121,24 +212,17 @@ for await (const chunk of process.stdin) input += chunk;
 
 let command = "";
 try {
-  command = JSON.parse(input)?.tool_input?.command ?? "";
+  // A line continuation (`\` or a backtick before the line break) joins the lines it splits.
+  command = (JSON.parse(input)?.tool_input?.command ?? "").replace(/[\\`]\r?\n/g, " ");
 } catch {
   process.exit(0);
 }
 
-const write = WRITES.map((re) => re.exec(command)).find(Boolean);
-if (!write) process.exit(0);
+const writes = WRITES.flatMap(({ re, flags }) => [...command.matchAll(re)].map((match) => ({ match, flags })));
+if (!writes.length) process.exit(0);
 
 const texts = [command];
-for (const { file, found } of messageFiles(command, write)) {
-  if (!found)
-    block(`the message file "${file}" cannot be read to check it for AI attribution - pass it as a literal path.`);
-  try {
-    texts.push(readFileSync(found, "utf8"));
-  } catch (error) {
-    block(`the message file "${file}" cannot be read to check it for AI attribution (${error.code ?? error.message}).`);
-  }
-}
+for (const { match, flags } of writes) texts.push(...messageTexts(command, match, flags));
 
 const hit = ATTRIBUTION.map((re) => texts.join("\n").match(re)).find(Boolean);
 if (hit)

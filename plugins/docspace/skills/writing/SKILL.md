@@ -19,8 +19,10 @@ Four kinds of text, four references. Load the one that fits; a PR description is
 ## Repo profile
 
 Read `.claude/profiles/writing.md` of the current repo, if it exists. It adds what differs per repo:
-the commit subject prefix, where UI strings live and how they are passed (client: locale JSON and
-`t()`; server: `.resx`), the repo's glossary, and the scan that lists the claims a branch writes.
+the commit subject prefix, where UI strings live and how they are passed (in the client, locale JSON
+and `t()`), the repo's glossary, and the scan that lists the claims a branch writes. Without a
+profile, take the prefix and the message style from the repo's recent `git log`, and say in the
+reply that the repo has no writing profile.
 
 ## Always
 

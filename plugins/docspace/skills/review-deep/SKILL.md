@@ -1,6 +1,6 @@
 ---
 name: review-deep
-description: "Deep multi-agent review of a DocSpace branch in any repo (client, server, buildtools, tests) against the repo's own rules (`.claude/rules/*.md`, CLAUDE.md) and its specs, for correctness, performance and security: scope the diff against the right base, take the repo's scan hints, fan out isolated reviewers per lens and chunk, build the class matrices, verify every finding in the code, and report in a fixed format. Also the re-check after fixes, the author's self-review, the hand-over check of a finished branch, and saturation (two independent passes and an estimate of what is still unfound). The repo-specific half (scan, rule bundles, extra lenses, matrices, build, gate) comes from the repo's `.claude/profiles/review-deep.md`. USE FOR: deep review, review with agents, check my branch before I hand it over, hand-over check, re-check the fixes, find all the findings — in any language the user writes in. DO NOT USE FOR: a quick one-reviewer pass (docspace:review), fixing the findings (a separate request, except after a self-review or a hand-over check), a single-file question."
+description: "Deep multi-agent review of a DocSpace branch in any repo (client, server, buildtools, tests) against the repo's own rules (`.claude/rules/*.md`, CLAUDE.md) and its specs, for correctness, performance and security: scope the diff against the right base, take the repo's scan hints, fan out isolated reviewers per lens and chunk, build the class matrices, verify every finding in the code, and report in a fixed format. Also the re-check after fixes, the author's self-review, the hand-over check of a finished branch, and saturation (two independent passes and an estimate of what is still unfound). The repo-specific half (scan, rule bundles, extra lenses, matrices, build, gate) comes from the repo's `.claude/profiles/review-deep.md`. USE FOR: deep review, review with agents, check my branch before I hand it over, hand-over check, re-check the fixes, find all the findings — in any language the user writes in. DO NOT USE FOR: a quick one-reviewer pass (docspace:review), fixing the findings (a separate request, except after a self-review or a hand-over check), a single-file question, a security-only or performance-only audit, running a test suite without a review (the repo's own skills for those, named in its profile)."
 argument-hint: "[<baseBranch>] [re-check <review.md>] [self-review | hand-over [full] | saturation] [--worktree] [run tests]"
 ---
 
@@ -411,16 +411,22 @@ Asked to find **all** findings, say first that reading cannot guarantee that; wh
 completeness inside the enumerated classes (§3 M) and a measured estimate of the rest. Then:
 
 1. **Freeze the sha** (or the tree, for uncommitted work). Every pass reviews it; nothing landing
-   during the run is included.
+   during the run is included. If the branch moves, finish on the frozen sha and leave the new
+   commits to §7.
 2. **Build every class matrix once.** Their rows are exhaustive, so they are not repeated per pass.
 3. **Two independent full passes** of §3 B, D, E, G: two sets of chunk agents with different chunk
    cuts (by subsystem in one, by call path in the other), each isolated. Collect both before
    verifying each through §4.
 4. **Match** the verified findings of the two passes by class and place. With `n1` and `n2` findings
    and `m` in common, the estimated total is `n1 × n2 / m` (capture–recapture); minus the union, it is
-   roughly what is still unfound. With zero or very small overlap the estimate is unavailable.
+   roughly what is still unfound. With zero or very small overlap the estimate is unavailable. Use
+   both coverage reports to target any unexamined paths; two empty findings lists alone give no
+   estimate of missed defects.
 5. **Stop** once the required paths and matrices are checked and the disagreements resolved. Report
    the union once, with the two counts, `m` and the estimate in the header.
 
 Saturation costs two to three times a normal review; say so before starting. As the first pass of a
-full hand-over check it also runs, once, the rules (A), A0 and the extra lenses.
+full hand-over check it also runs, once, the rules (A), A0 and the extra lenses. The author does not
+stop at the report: the union is fixed in one batch, the batch check runs on it
+(`references/fixing-findings.md` §6), and the Hand-over block records the two counts, `m`, the
+estimate, the lenses and the matrices with their row counts.

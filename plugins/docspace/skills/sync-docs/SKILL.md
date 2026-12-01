@@ -32,7 +32,8 @@ It names:
   is fixed in.
 
 Without a profile, the rules are the only documents, checked against
-the code of this repo. Run the profile's locate step before §1, and name
+the code of this repo, and the report's first line says "no sync-docs
+profile". Run the profile's locate step before §1, and name
 in the report's first line every external document set with its path
 and branch, so the reader knows which version it was checked against.
 

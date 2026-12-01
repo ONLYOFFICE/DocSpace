@@ -88,7 +88,7 @@ directory (`DOCSPACE_CLIENT_ROOT` overrides it). A run keeps `index.json`, `bugs
 `decisions.json`, `actions.json`, `apply-log.json`, `suggestions.md` and
 `report.md`.
 
-For a parallel review (`/bugs-audit … agents=N`), `split --parts N` divides
+For a parallel review (`/docspace:bugs-audit … agents=N`), `split --parts N` divides
 `bugs.json` into `part-<k>.json` by component (a large one cut into chunks),
 each agent writes
 `decisions.part-<k>.json`, and `merge` joins them into `decisions.json`,
@@ -118,7 +118,7 @@ addresses - personal data, so local only; or `BZ_FRONT_TEAM` /
 `backendTeam`.
 
 The review between `export` and `plan` (writing `decisions.json`) is done by
-`/bugs-audit` — see its SKILL.md for the decision schema and evidence rules.
+`/docspace:bugs-audit` — see its SKILL.md for the decision schema and evidence rules.
 `export --sample/--batch` leave out every open bug whose last comment is an
 audit comment (looked up in Bugzilla, so runs from another machine count too)
 and the bugs of a run marked `files-only` (a run the user chose not to apply);
@@ -137,7 +137,7 @@ finding, whatever the verdict (only high-confidence closes and quick fixes also
 change fields), and every comment ends with
 "— Generated with Claude Code (<model>)" — `plan` requires `--model`. Comments
 are posted in Russian or English: `plan --lang ru|en`, or, run in a terminal
-without the flag, `plan` asks on the console (the `/bugs-audit` skill asks with a
+without the flag, `plan` asks on the console (the `/docspace:bugs-audit` skill asks with a
 choice dialog instead). `plan` rejects a comment that is not in the chosen
 language. `report.md` and `suggestions.md` stay in Russian and are split by
 where the fix belongs (client, server, editors, ai-chat, ui-kit, other) — the
