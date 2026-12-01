@@ -39,11 +39,21 @@ this skill, and wherever it is more specific than this file, it wins. Its sectio
 | **Gate** | what stops a hand-over whatever the branch is, and the command that checks it |
 | **Dependencies** | optional tools and what each one's absence degrades |
 | **Do not report** | the repo's known noise |
-| **Hand-over extras** | lines the repo adds to the Hand-over block |
+| **Hand-over extras** | lines the repo adds to the Hand-over block, and where it keeps the block when its commit messages carry no body |
+
+Where this skill and its references put something into a commit message (the Hand-over block, proving
+red, "Not verified", findings left unfixed), a repo whose commit messages are a single subject line
+(its `writing.md` profile) puts it into the PR description instead, and its reviewer reads it there.
 
 The plugin's scope script is `node "${CLAUDE_PLUGIN_ROOT}/scripts/review/review-scope.mjs"` — a
 profile is read as a plain file, so it calls it "the plugin's scope script" and this line gives the
 path.
+
+The plugin's version is `version` in `${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json`. The report
+header and the Hand-over block carry it, since a repo's own scan does not see a change of the
+plugin's half of the rules; a reviewer or a re-check that runs with another version than the block
+names says so in its header; what moved between the two is in the super-repo's
+`git log -- plugins/docspace`.
 
 **No profile:** the scan is the plugin's scope script with `--diff`, plus
 `git diff --check <merge-base>`; lens A takes every `.claude/rules/*.md` whose `paths:` match a
@@ -72,7 +82,8 @@ report header — a thinner review is never mistaken for a full one.
     passes on one frozen state, with the estimate of what is still unfound. It costs two to three
     times a review: say so when offering it.
 
-  One pass finds about 55–60% of what is there, so the reviewer's own pass keeps finding what the
+  One pass finds about 55–60% of what is there (two passes on one server branch: 22 and 20
+  findings, 12 in common), so the reviewer's own pass keeps finding what the
   author's skipped; on a large branch two passes and the estimate are what make a clean hand-over
   likely.
 

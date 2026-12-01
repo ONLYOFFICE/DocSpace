@@ -3,7 +3,8 @@
 ## Header and coverage
 
 Header line: repo, branch, base, number of commits and files, the sha (or tree) reviewed, the
-profile used ("no review-deep profile" when there is none), what was run (build / style / tests) and
+profile used ("no review-deep profile" when there is none), the `docspace` plugin version the review
+ran with (`version` of the plugin's `.claude-plugin/plugin.json`), what was run (build / style / tests) and
 what was **not** — "verified by reading the code, tests not run" when that is the case — the rules
 copy the review ran with (the base's when you read the base's), and, with earlier checks of the
 branch, the newest sha they covered.
@@ -111,7 +112,7 @@ the only findings in it are the accepted ones under Known limitations.
 
 ```
 Hand-over check
-- checked tree: <tree id>; final tree: <tree id after the fixes>; date; base <base> at merge-base <sha>, rules of the base: yes
+- checked tree: <tree id>; final tree: <tree id after the fixes>; date; base <base> at merge-base <sha>, rules of the base: yes; plugin docspace <version>
 - passes: <light: one pass, n = .. | full: two independent passes n1 = .., n2 = .., in common m = ..,
   estimated unfound .. | review round <date>: n = ..>; all fixed in one batch
 - batch check: scan hints answered; texts re-read; claims written: <n pinned by a test | n CODE-ONLY>;

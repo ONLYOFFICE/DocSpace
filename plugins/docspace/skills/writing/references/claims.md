@@ -17,7 +17,7 @@ code under them.
 - A task is ticked only when done; a blocked one stays unticked with its reason or moves to a follow-up (§4)
 - A commit message says "updated" only for what it updated, and is checked before it is pushed (§4)
 - A citation names a member, not a line range, so it survives edits above it (§4)
-- A number or absolute word a fix round writes names its test, or says CODE-ONLY; a library's behaviour, a test that shows it (§5)
+- A number or absolute word a fix round writes names its test, or says CODE-ONLY; a library's behaviour, a test that shows it (§6)
 
 ## 1. A claim points at the code or the test that makes it true
 
@@ -56,7 +56,12 @@ change made the call ask it.
 - A commit message is checked before it is pushed: once pushed it cannot change, so a review that
   finds it wrong can only ask for the PR description to say it right.
 
-## 5. A claim the fix writes is pinned in the same batch
+## 5. What the repository's scan gives
+
+In the repository's own rule, when it has one (the server: `.claude/rules/claims.md` §5). The number
+is kept here so that `[claims.md §N]` names the same section in both files.
+
+## 6. A claim the fix writes is pinned in the same batch
 
 - A number or an absolute word that a fix round adds to a comment, a spec or a commit message names,
   in the same batch, the test that pins it, or is marked CODE-ONLY. A statement about how a dependency

@@ -53,7 +53,8 @@ This is the one schedule of self-reviews, hand-over checks and re-checks.
      nearest case that must keep working are both exercised.
 - **Before the first hand-over:** offer the hand-over check (`review-deep` §0 "Hand-over"). The light
   one is the default; offer the full one for a branch of more than ~1 500 added product lines or one
-  with a multi-step operation, or when the user asks. One pass finds about 55–60% of what is there.
+  with a multi-step operation, or when the user asks. One pass finds about 55–60% of what is there
+  (two passes on one server branch: 22 and 20 findings, 12 in common).
 - **A review round ends at its fixes.** Keep the reviewer's report and the reviewed sha. Fix every
   finding in one batch; under each ID record the change and its evidence, or the reason for another
   disposition. Run the batch check, write the Hand-over block for the new tree, and hand the branch

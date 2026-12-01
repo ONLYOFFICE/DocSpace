@@ -114,5 +114,8 @@ skills to the plugin skill that runs it (`/opsx:apply` → `/docspace:openspec-a
 
 The server's own `openspec-maintain` is not generated and stays in the server repository.
 
-A repository that keeps its own `.claude/skills/openspec-*` or `.claude/commands/opsx/` is still
-"configured for Claude" in the CLI's eyes, and `openspec update` keeps regenerating its copies there.
+A repository that keeps its own copy of a generated skill (`.claude/skills/openspec-propose` and the
+rest) or `.claude/commands/opsx/` is still "configured for Claude" in the CLI's eyes, and
+`openspec update` keeps regenerating its copies there. The CLI looks for the generated skill names
+only: the server's `openspec-maintain` does not count (checked with 1.17.0: no tool configured in
+client or server).
