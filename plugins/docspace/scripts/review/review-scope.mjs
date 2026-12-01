@@ -3,7 +3,8 @@
  * Resolve the review scope for the current branch: which base branch to diff
  * against, in the root repo and in every submodule that carries its own branch.
  *
- * Read-only except for `--save`, which records the resolved base in git config.
+ * Read-only except for `--save`, which records the resolved base in git config,
+ * and `--fetch`, which runs `git fetch --all` before resolving it.
  *
  * Usage (from the root of any DocSpace repo):
  *   node ${CLAUDE_PLUGIN_ROOT}/scripts/review/review-scope.mjs

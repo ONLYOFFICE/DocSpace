@@ -46,7 +46,9 @@ them.
 
 Personal, untracked overrides for the review base go to `.claude/review.local.json`
 (`{ "reviewBase": "release/v4.1.0" }`); a committed `.claude/review.json` holds repo-wide
-`basePatterns`.
+`basePatterns`. Both are read by the plugin's `review-scope.mjs`, the scan of a repo whose profile
+does not name its own; a repo with its own scan (server: `scan.py --base <base>`) takes the base the
+way its profile says.
 
 ## Installing
 

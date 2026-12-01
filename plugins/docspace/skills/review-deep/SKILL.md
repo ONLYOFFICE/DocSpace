@@ -70,9 +70,11 @@ report header — a thinner review is never mistaken for a full one.
   earlier review in this conversation. Go to §7 after §1.
 - **Saturation** — "find all the findings", "why does every run find something new", "review until
   nothing is left". Go to §9.
-- **Self-review** — the author's one-pass check of their own branch while it is being written. Run it
+- **Self-review** — the author's one-pass check of their own branch while it is being written. It runs
+  when the user asks for it: a run of this skill with its reviewer agents is the user's call. Run it
   as a first review, against the base the reviewer will use, with the scan's worktree mode while the
-  work is uncommitted. Only the end differs: §8 "Self-review".
+  work is uncommitted. Only the end differs: §8 "Self-review". A finished branch gets the hand-over
+  check below instead.
 - **Hand-over** — the author's check of a finished branch before it goes to the reviewer. Two depths,
   both ending with the self-review's end, the gate, and the Hand-over block:
   - **light**, the default: the whole first review once (§1–§6: every lens, the matrices, the build).
@@ -86,7 +88,8 @@ report header — a thinner review is never mistaken for a full one.
   One pass finds about 55–60% of what is there (two passes on one server branch: 22 and 20
   findings, 12 in common), so the reviewer's own pass keeps finding what the
   author's skipped; on a large branch two passes and the estimate are what make a clean hand-over
-  likely.
+  likely. Uncommitted work is checked as a tree; a commit of exactly that tree is the checked state,
+  and until it is committed the tree exists only in the clone that ran the check.
 
 One review covers **one sha** (or one tree, for uncommitted work). While fix rounds keep landing, a
 fresh first review of the whole branch finds new things every time for two reasons that look the

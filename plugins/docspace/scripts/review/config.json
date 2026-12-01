@@ -3,7 +3,8 @@
     "release/*",
     "hotfix/*",
     "develop",
-    "master"
+    "master",
+    "main"
   ],
   "submodules": "auto",
   "maxCommitsAhead": 500,
