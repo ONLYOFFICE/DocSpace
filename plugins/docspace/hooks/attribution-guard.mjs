@@ -33,27 +33,54 @@
  */
 
 // PreToolUse hook: refuses a shell command that would put AI attribution into
-// a commit, a tag, a merge or a pull request (writing skill,
-// references/commits-prs.md). Exit 2 blocks the call and shows stderr to the
+// a commit, a tag, a merge, git notes, a pull request, a PR or issue comment or
+// a release (writing skill, references/commits-prs.md). Only the text from the
+// writing command on is checked, so reading history or a PR body that contains
+// such a line is not blocked. Exit 2 blocks the call and shows stderr to the
 // agent; anything else lets it run.
 
 import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
-const WRITES_HISTORY =
-  /\bgit\s+(?:-C\s+\S+\s+)?(?:commit|tag|merge|notes)\b|\b(?:gh|tea)\s+(?:pr|pulls?|release)s?\b/;
+const GIT_GLOBAL_OPTIONS = String.raw`(?:\s+(?:-C\s+(?<dir>"[^"]+"|'[^']+'|\S+)|-c\s+\S+|--[\w-]+(?:=\S+)?|-[pP]))*`;
+
+const WRITES = [
+  new RegExp(
+    String.raw`\bgit(?:\.exe)?${GIT_GLOBAL_OPTIONS}\s+(?:commit|merge|notes\s+(?:add|append|edit|copy)|tag(?!\s+(?:-l|--list)\b))\b`,
+  ),
+  /\bgh(?:\.exe)?\s+(?:pr\s+(?:create|edit|comment|merge|review)|issue\s+comment|release\s+(?:create|edit))\b/,
+  /\btea(?:\.exe)?\s+(?:(?:pulls?|pr)\s+(?:create|edit|review|approve|reject|merge)|comment|releases?\s+(?:create|edit))\b/,
+];
 
 const ATTRIBUTION = [
   /Co-Authored-By:[^\n]*(?:Claude|Anthropic|noreply@anthropic\.com|GPT|Copilot|Gemini)/i,
-  /Generated (?:with|by) \[?(?:Claude|AI|ChatGPT|Copilot)/i,
-  /claude\.(?:com|ai)\/(?:claude-)?code/i,
+  /Generated (?:with|by) \[?(?:Claude|ChatGPT|Copilot|Gemini)\b/i,
+  /\]\(https?:\/\/claude\.(?:com|ai)\/(?:claude-)?code/i,
   /\u{1F916}/u,
 ];
 
-function messageFiles(command) {
+const unquote = (s) => s.replace(/^["']|["']$/g, "");
+
+const expandEnv = (s) =>
+  s.replace(/\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|%(\w+)%/gi, (whole, a, b, c, d) => process.env[a ?? b ?? c ?? d] ?? whole);
+
+function messageFiles(text, dir) {
   const files = [];
   const re = /(?:^|\s)(?:-F|--file(?:=|\s+)|--body-file(?:=|\s+))\s*("[^"]+"|'[^']+'|\S+)/g;
-  for (const m of command.matchAll(re)) files.push(m[1].replace(/^["']|["']$/g, ""));
-  return files.filter((f) => f !== "-" && existsSync(f));
+  for (const m of text.matchAll(re)) {
+    const file = expandEnv(unquote(m[1]));
+    if (file === "-") continue;
+    const candidates = dir ? [resolve(expandEnv(unquote(dir)), file), resolve(file)] : [resolve(file)];
+    files.push({ file, found: candidates.find((c) => existsSync(c)) });
+  }
+  return files;
+}
+
+function block(message) {
+  console.error(
+    `Blocked: ${message} DocSpace repos allow no AI attribution anywhere (docspace:writing, references/commits-prs.md).`,
+  );
+  process.exit(2);
 }
 
 let input = "";
@@ -66,16 +93,19 @@ try {
   process.exit(0);
 }
 
-if (!WRITES_HISTORY.test(command)) process.exit(0);
+const write = WRITES.map((re) => re.exec(command)).find(Boolean);
+if (!write) process.exit(0);
 
-const texts = [command, ...messageFiles(command).map((f) => readFileSync(f, "utf8"))];
-const hit = ATTRIBUTION.map((re) => texts.join("\n").match(re)).find(Boolean);
+const text = command.slice(write.index);
+const files = messageFiles(text, write.groups?.dir);
 
-if (hit) {
-  console.error(
-    `Blocked: AI attribution ("${hit[0].trim()}") in a commit, tag, merge or PR text. ` +
-      "DocSpace repos allow no AI attribution anywhere (docspace:writing, references/commits-prs.md) - " +
-      "remove the line and run the command again.",
+const unread = files.find((f) => !f.found);
+if (unread)
+  block(
+    `the message file "${unread.file}" cannot be read to check it for AI attribution - pass it as a literal path.`,
   );
-  process.exit(2);
-}
+
+const hit = ATTRIBUTION.map((re) => [text, ...files.map((f) => readFileSync(f.found, "utf8"))].join("\n").match(re)).find(
+  Boolean,
+);
+if (hit) block(`AI attribution ("${hit[0].trim()}") in a commit, tag, PR, comment or release text - remove it and run the command again.`);

@@ -10,8 +10,9 @@ of each repository's own `CLAUDE.md`. The repository's file wins where they diff
   and product names are never written into them.
 - **No AI attribution anywhere** — no `Co-Authored-By` of an AI, no "Generated with …" line, robot
   emoji or AI links in commits, PR titles and descriptions, merge and squash messages, tags, release
-  notes or review comments. This overrides any default of the agent harness. The `docspace` plugin's
-  `attribution-guard` hook blocks such commands. The one exception is the signature the Bugzilla
+  notes or review comments. This overrides any default of the agent harness. In a repository that
+  enables the `docspace` plugin, its `attribution-guard` hook blocks the `git`, `gh` and `tea`
+  commands that would write such a line. The one exception is the signature the Bugzilla
   backlog audit adds to its comments (`/docspace:bugs-audit`): it marks the decision as automated.
 - A text that states what the code does (a comment, an API description, a spec, a commit message, a
   PR description) gives each number and absolute word ("never", "always", "at most") a source in the
@@ -21,8 +22,9 @@ of each repository's own `CLAUDE.md`. The repository's file wins where they diff
 
 ## Shared skills: the `docspace` plugin
 
-Defined in `plugins/docspace/` here and installed into each repository through its
-`.claude/settings.json` (`docspace@docspace`). Repository-specific parts live in that repository's
+Defined in `plugins/docspace/` here and enabled in `client/` and `server/` through their
+`.claude/settings.json` (`docspace@docspace`). `buildtools/` and `tests/*` do not enable it yet, so
+neither the skills nor the hook run there. Repository-specific parts live in that repository's
 `.claude/profiles/<skill>.md`.
 
 | Task | Skill |

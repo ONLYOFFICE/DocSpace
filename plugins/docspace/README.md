@@ -20,7 +20,7 @@ their own (submodules of this one), so a `.claude/` folder here is never seen fr
 | `/docspace:writing` | how commit messages, PRs, behaviour texts, documents and UI strings are written | `writing.md` |
 | `/docspace:sync-docs` | rules (and further docs) vs code: which side went stale | `sync-docs.md` |
 | `/docspace:bug`, `/docspace:bugs`, `/docspace:bugs-audit` | Bugzilla: read a bug, list bugs, audit the backlog | — |
-| `/docspace:openspec-*` | OpenSpec workflows (propose, apply, archive, explore, sync, update) | — |
+| `/docspace:openspec-*` | OpenSpec workflows (propose, explore, apply, update, sync, archive, new, continue, verify, onboard) | — |
 
 | Agent | Used by |
 |---|---|
@@ -29,7 +29,7 @@ their own (submodules of this one), so a `.claude/` folder here is never seen fr
 
 | Hook | What it does |
 |---|---|
-| `attribution-guard` (PreToolUse, Bash/PowerShell) | blocks `git commit`/`tag`/`merge`, `gh`/`tea` PR and release commands whose text carries AI attribution |
+| `attribution-guard` (PreToolUse, Bash/PowerShell) | blocks `git` commit/tag/merge/notes and `gh`/`tea` PR, comment and release commands whose text or message file carries AI attribution |
 
 Scripts: `scripts/review/review-scope.mjs` (base branch and scope of a review, any repo),
 `scripts/bugzilla/*.mjs` (Bugzilla REST; setup in `scripts/bugzilla/README.md` — the personal config
@@ -51,7 +51,7 @@ Personal, untracked overrides for the review base go to `.claude/review.local.js
 ## Installing
 
 Each repository declares the marketplace and enables the plugin in its committed
-`.claude/settings.json`:
+`.claude/settings.json` — today `client` and `server`; `buildtools` and `tests/*` do not yet:
 
 ```json
 {
@@ -106,7 +106,11 @@ mkdir /tmp/openspec-gen && cd /tmp/openspec-gen && git init -q
 npx -y @fission-ai/openspec@<version> init --tools claude --no-animation --force .
 rm -rf <DocSpace>/plugins/docspace/skills/openspec-*
 cp -r .claude/skills/openspec-* <DocSpace>/plugins/docspace/skills/
+node <DocSpace>/plugins/docspace/scripts/openspec/plugin-names.mjs
 ```
+
+The plugin ships no `/opsx:*` commands: the last step rewrites every `/opsx:<workflow>` in the generated
+skills to the plugin skill that runs it (`/opsx:apply` → `/docspace:openspec-apply-change`).
 
 The server's own `openspec-maintain` is not generated and stays in the server repository.
 
