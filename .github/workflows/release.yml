@@ -41,13 +41,22 @@ on:
         required: true
         default: true
 
+permissions: {}
+
 jobs:
-  extract-version:
-    name: Version retrieval
+  config:
+    name: Configuration
     runs-on: ubuntu-latest
     outputs:
+      repos: ${{ steps.set.outputs.repos }}
       version: ${{ steps.extract.outputs.version }}
+      target_branches: ${{ steps.validate.outputs.target_branches }}
     steps:
+      - id: set
+        name: Set repos list
+        run: |
+          echo 'repos=["DocSpace","DocSpace-buildtools","DocSpace-client","DocSpace-server"]' >> "$GITHUB_OUTPUT"
+
       - id: extract
         name: Extract & validate version
         shell: bash
@@ -67,16 +76,54 @@ jobs:
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - id: validate
+        name: Validate inputs
+        shell: bash
+        env:
+          TARGET_BRANCHES: ${{ github.event.inputs.target_branches }}
+          TRIGGER_DOCKER_RELEASE: ${{ github.event.inputs.trigger_docker_release }}
+          DOCKER_VERSION: ${{ github.event.inputs.docker_version }}
+          TRIGGER_PACKAGES_RELEASE: ${{ github.event.inputs.trigger_packages_release }}
+          PACKAGE_BUILD_NUMBERS: ${{ github.event.inputs.package_build_numbers }}
+        run: |
+          # Normalize target branches: strip spaces, drop empty items, allow safe characters only
+          IFS=',' read -ra RAW_BRANCHES <<< "${TARGET_BRANCHES}"
+          BRANCHES=()
+          for BRANCH in "${RAW_BRANCHES[@]}"; do
+            BRANCH="${BRANCH//[[:space:]]/}"
+            [[ -z "${BRANCH}" ]] && continue
+            [[ "${BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::Invalid target branch: ${BRANCH}"; exit 1; }
+            BRANCHES+=("${BRANCH}")
+          done
+          [[ ${#BRANCHES[@]} -gt 0 ]] || { echo "::error::Target branches list is empty"; exit 1; }
+
+          if [[ "${TRIGGER_DOCKER_RELEASE}" == "true" && ! "${DOCKER_VERSION}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid Docker build number (expected digits only)"
+            exit 1
+          fi
+
+          if [[ "${TRIGGER_PACKAGES_RELEASE}" == "true" ]]; then
+            SLASHES="${PACKAGE_BUILD_NUMBERS//[^\/]/}"
+            [[ ${#SLASHES} -eq 2 ]] || { echo "::error::Invalid package build numbers (expected DEB/RPM/EXE, e.g. 123/456/789)"; exit 1; }
+            IFS='/' read -r -a PACKAGE_PARTS <<< "${PACKAGE_BUILD_NUMBERS}"
+            for PART in "${PACKAGE_PARTS[@]}"; do
+              [[ "${PART}" =~ ^[[:space:]]*([0-9]+|none)?[[:space:]]*$ ]] || { echo "::error::Invalid package build number (expected digits, 0, none or empty per type)"; exit 1; }
+            done
+          fi
+
+          echo "target_branches=$(IFS=,; echo "${BRANCHES[*]}")" >> "$GITHUB_OUTPUT"
+
   trigger_docker_release:
     if: ${{ github.event.inputs.trigger_docker_release == 'true' }}
     name: Trigger Docker release
     runs-on: ubuntu-latest
-    needs: [release, extract-version]
+    needs: [ config, release ]
     outputs:
       docker_run_id: ${{ steps.docker_release.outputs.docker_run_id }}
     env:
       GH_TOKEN: ${{ secrets.GH_TOKEN }}
-      VERSION: ${{ needs.extract-version.outputs.version }}
+      VERSION: ${{ needs.config.outputs.version }}
+      DOCKER_BUILD_NUMBER: ${{ github.event.inputs.docker_version }}
     steps:
       - name: Trigger Docker release
         id: docker_release
@@ -84,10 +131,10 @@ jobs:
           DOCKER_VERSION="${VERSION#v}.1"
 
           WORKFLOW_ID=$(gh api repos/${{ github.repository }}-buildtools/actions/workflows \
-            --jq '.workflows[] | select(.path == ".github/workflows/release-docspace.yaml") | .id')
+            --jq '.workflows[] | select(.path == ".github/workflows/release-docker.yaml") | .id')
 
           gh api /repos/${{ github.repository }}-buildtools/actions/workflows/${WORKFLOW_ID}/dispatches -X POST \
-            -f "ref=${{ github.ref_name }}" -f "inputs[release_version]=${DOCKER_VERSION}" -f "inputs[source_version]=${VERSION#v}.${{ github.event.inputs.docker_version }}"
+            -f "ref=${{ github.ref_name }}" -f "inputs[release_version]=${DOCKER_VERSION}" -f "inputs[source_version]=${VERSION#v}.${DOCKER_BUILD_NUMBER}"
 
           until [ -n "${DOCKER_RUN_ID}" ]; do
             DOCKER_RUN_ID=$(gh api repos/${{ github.repository }}-buildtools/actions/runs \
@@ -101,7 +148,7 @@ jobs:
     if: ${{ github.event.inputs.trigger_packages_release == 'true' }}
     name: Trigger Packages release
     runs-on: ubuntu-latest
-    needs: [release, extract-version]
+    needs: [ config, release ]
     outputs:
       deb_build_number: ${{ steps.package_release.outputs.deb_build_number }}
       rpm_build_number: ${{ steps.package_release.outputs.rpm_build_number }}
@@ -109,37 +156,66 @@ jobs:
     env:
       JENKINS_URL: ${{ secrets.JENKINS_URL }}
       JENKINS_TOKEN: ${{ secrets.JENKINS_TOKEN }}
-      VERSION: ${{ needs.extract-version.outputs.version }}
+      VERSION: ${{ needs.config.outputs.version }}
     steps:
       - name: Trigger Packages release
         id: package_release
+        env:
+          PACKAGE_BUILD_NUMBERS: ${{ github.event.inputs.package_build_numbers }}
         run: |
-          declare -A NUM; IFS='/' read -r -a A <<< ""${{ github.event.inputs.package_build_numbers }}""; NUM=([deb]="${A[0]}" [rpm]="${A[1]}" [exe]="${A[2]}")
+          # Trigger a Jenkins job and print the number of the exact build created from its queue item
+          trigger_build(){
+            local URL="$1" HEADERS ITEM_ID RESPONSE BUILD_NUMBER DEADLINE
+            HEADERS=$(curl -fsS -D - -o /dev/null -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${URL}") || return 1
+            ITEM_ID=$(grep -ioE '/queue/item/[0-9]+' <<< "${HEADERS}" | grep -oE '[0-9]+' | head -n 1)
+            [[ -n "${ITEM_ID}" ]] || { echo "Queue item is missing in the response headers" >&2; return 1; }
+
+            DEADLINE=$((SECONDS + 300))
+            while (( SECONDS < DEADLINE )); do
+              RESPONSE=$(curl -fsS -u "${JENKINS_TOKEN}" "${JENKINS_URL}/queue/item/${ITEM_ID}/api/json") || return 1
+              [[ $(jq -r '.cancelled // false' <<< "${RESPONSE}") == true ]] && { echo "Queue item ${ITEM_ID} was cancelled" >&2; return 1; }
+              BUILD_NUMBER=$(jq -r '.executable.number // empty' <<< "${RESPONSE}")
+              [[ -n "${BUILD_NUMBER}" ]] && { echo "${BUILD_NUMBER}"; return 0; }
+              sleep 5
+            done
+            echo "Queue item ${ITEM_ID} did not start within 300s" >&2
+            return 1
+          }
+
+          declare -A NUM; IFS='/' read -r -a PARTS <<< "${PACKAGE_BUILD_NUMBERS}"; NUM=([deb]="${PARTS[0]}" [rpm]="${PARTS[1]}" [exe]="${PARTS[2]}")
+          FAILED=0
 
           for TYPE in deb rpm exe; do
-            BUILD_NUM=${NUM[${TYPE}]}
-            [[ -z "${BUILD_NUM//[[:space:]]/}" || "$BUILD_NUM" == 0 || "$BUILD_NUM" == "none" ]] && { echo "::warning::[${TYPE}] BUILD_NUM is empty/0/none/spaces, skip"; continue; }
+            BUILD_NUM=${NUM[${TYPE}]//[[:space:]]/}
+            [[ -z "${BUILD_NUM}" || "$BUILD_NUM" == 0 || "$BUILD_NUM" == "none" ]] && { echo "::warning::[${TYPE}] BUILD_NUM is empty/0/none/spaces, skip"; continue; }
             
             PUBLISH_JOB=$([ "$TYPE" = "exe" ] && echo "production.docspace.${TYPE}.publish" || echo "production.${TYPE}.publish")
 
-            curl -s -S -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/toggleLogKeep" -o /dev/null
-            [[ $(jq -r '.keepLog' <<< "$(curl -s -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/api/json")") == true ]] || echo "::error:: [${TYPE}] LogKeep not applied"
-            curl -s -S -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/submitDescription" -o /dev/null
-            [[ $(jq -r '.description' <<< "$(curl -s -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/api/json")") != "" ]] || echo "::error:: [${TYPE}] Description not set"
+            curl -fsS -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/toggleLogKeep" -o /dev/null
+            [[ $(jq -r '.keepLog' <<< "$(curl -fsS -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/api/json")") == true ]] || echo "::error:: [${TYPE}] LogKeep not applied"
+            curl -fsS -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/submitDescription" -o /dev/null
+            [[ $(jq -r '.description' <<< "$(curl -fsS -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/api/json")") != "" ]] || echo "::error:: [${TYPE}] Description not set"
 
-            curl -s -S -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/${PUBLISH_JOB}/$([ "${TYPE}" = "exe" ] && echo "build" || echo "buildWithParameters")" -o /dev/null
-            sleep 10
-            [[ $(jq -r '.building' <<< "$(curl -s -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/${PUBLISH_JOB}/lastBuild/api/json")") == true ]] && echo "[${TYPE}] Build started" || echo "::error:: [${TYPE}] Build not started"
-            echo "${TYPE}_build_number=$(curl -s -S -L -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/${PUBLISH_JOB}/lastBuild/api/json" | jq '.number')" >> "$GITHUB_OUTPUT"
+            if PUBLISH_BUILD_NUMBER=$(trigger_build "${JENKINS_URL}/job/${PUBLISH_JOB}/$([ "${TYPE}" = "exe" ] && echo "build" || echo "buildWithParameters")"); then
+              echo "[${TYPE}] Build #${PUBLISH_BUILD_NUMBER} started"
+              echo "${TYPE}_build_number=${PUBLISH_BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error:: [${TYPE}] Build not started"
+              FAILED=1
+            fi
           done
+
+          [ "${FAILED}" -eq 0 ]
 
   create_and_merge_pr:
     name: Create/merge PRs ${{ matrix.repo }}
     runs-on: ubuntu-latest
-    needs: extract-version
+    needs: [ config ]
+    env:
+      TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
     strategy:
       matrix:
-        repo: [ "DocSpace", "DocSpace-buildtools", "DocSpace-client", "DocSpace-server" ]
+        repo: ${{ fromJson(needs.config.outputs.repos) }}
     steps:
       - name: Set up Gitea CLI
         run: |
@@ -157,7 +233,7 @@ jobs:
             [[ ${1} == changelog/* ]] && echo "CHANGELOG_BRANCH=${BRANCH_NAME}" >> "$GITHUB_ENV" || true
           }
 
-          IFS=',' read -ra BRANCHES <<< "${{ github.event.inputs.target_branches }}"
+          IFS=',' read -ra BRANCHES <<< "${TARGET_BRANCHES}"
           for BRANCH in "${{ github.ref_name }}" "${BRANCHES[@]}"; do
             check_branch "$BRANCH" || exit 1
           done
@@ -178,7 +254,7 @@ jobs:
           }
 
           sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
-          IFS=',' read -ra BRANCHES <<< "${{ github.event.inputs.target_branches }}"
+          IFS=',' read -ra BRANCHES <<< "${TARGET_BRANCHES}"
           for BRANCH in "${BRANCHES[@]}"; do
             check_commits_difference "${{ github.ref_name }}" "${BRANCH}" "SKIP_PR_$(sanitize <<<"$BRANCH")"
           done
@@ -211,7 +287,7 @@ jobs:
           }
 
           sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
-          IFS=, read -ra BRANCHES <<< "${{ github.event.inputs.target_branches }}"
+          IFS=, read -ra BRANCHES <<< "${TARGET_BRANCHES}"
           for BASE in "${BRANCHES[@]}"; do
             create_pr "${{ github.ref_name }}" "$BASE" "SKIP_PR_$(sanitize <<<"$BASE")"
           done
@@ -257,7 +333,7 @@ jobs:
           }
 
           sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
-          IFS=, read -ra BRANCHES <<<"${{ github.event.inputs.target_branches }}"
+          IFS=, read -ra BRANCHES <<<"${TARGET_BRANCHES}"
           for BASE in "${BRANCHES[@]}"; do
             merge "${{ github.ref_name }}" "$BASE" "SKIP_PR_$(sanitize <<<"$BASE")"
           done
@@ -270,13 +346,14 @@ jobs:
     if: ${{ github.event.inputs.trigger_release == 'true' }}
     name: Release ${{ matrix.repo }}
     runs-on: ubuntu-latest
-    needs: [create_and_merge_pr, extract-version]
+    needs: [ config, create_and_merge_pr ]
     env:
-      VERSION: ${{ needs.extract-version.outputs.version }}
+      VERSION: ${{ needs.config.outputs.version }}
+      TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
     strategy:
       fail-fast: false
       matrix:
-        repo: [ "DocSpace", "DocSpace-buildtools", "DocSpace-client", "DocSpace-server" ]
+        repo: ${{ fromJson(needs.config.outputs.repos) }}
     steps:
       - name: Set up Gitea CLI
         run: |
@@ -286,50 +363,60 @@ jobs:
 
       - name: Wait for all PR merges across repositories
         env:
-          REPOS: "DocSpace DocSpace-client DocSpace-server DocSpace-buildtools"
+          REPOS: ${{ join(fromJson(needs.config.outputs.repos), ' ') }}
         run: |
           echo "Waiting for PR merges in all repositories..."
 
           sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
-          IFS=, read -ra BRANCHES <<<"${{ github.event.inputs.target_branches }}"
+          IFS=, read -ra BRANCHES <<<"${TARGET_BRANCHES}"
           for BASE in "${BRANCHES[@]}"; do
             FLAG="SKIP_PR_$(sanitize <<<"$BASE")"
             [[ "${!FLAG}" == "true" ]] && { echo "↷ Skip ${{ github.ref_name }} → ${BASE} (${FLAG}=true)"; continue; }
             BASE_BRANCHES+=("${BASE}")
           done
           
+          PREVIOUS_STATUS=""
           while :; do
             MERGED=0
+            STATUS=""
             TOTAL=$(( $(set -- ${REPOS}; echo $#) * ${#BASE_BRANCHES[@]} ))
             for REPO in ${REPOS}; do
-              echo "├ ${REPO}"
+              STATUS+="├ ${REPO}"$'\n'
               for BASE in "${BASE_BRANCHES[@]}"; do
                 PR_JSON=$(tea pr list --login ${{ secrets.GITEA_HOST }} --repo ${{ github.repository_owner }}/${REPO} \
                   --state all --fields head,base,state,url --output json \
                   | jq -c --arg head "${{ github.ref_name }}" --arg base "${BASE}" \
                   '[.[]|select(.head==$head and .base==$base)] | if length>0 then .[0] else {state: "not_found", url: ""} end')
-                PR_STATE=$(echo "${PR_JSON}" | jq -r '.state') 
+                PR_STATE=$(echo "${PR_JSON}" | jq -r '.state')
 
-                [[ "${PR_STATE}" == merged || "${PR_STATE}" == "closed" ]] && { MERGED=$((MERGED + 1)); echo "│  ├ ${BASE} ✅ ${PR_STATE}"; } || { echo "│  ├ ${BASE} ❌ ${PR_STATE}"; }
+                [[ "${PR_STATE}" == merged || "${PR_STATE}" == "closed" ]] && { MERGED=$((MERGED + 1)); STATUS+="│  ├ ${BASE} ✅ ${PR_STATE}"$'\n'; } || STATUS+="│  ├ ${BASE} ❌ ${PR_STATE}"$'\n'
                 [ "${PR_STATE}" = "not_found" ] && TOTAL=$(( TOTAL - 1 ));
               done
             done
-            [ "${MERGED}" -eq "${TOTAL}" ] && break || echo "${MERGED}/${TOTAL} PR(s) merged. Waiting for the rest..."
-            printf '%.0s-' {1..48}; echo
+
+            # Print the status only when it changes to keep the live log small
+            if [[ "${STATUS}" != "${PREVIOUS_STATUS}" ]]; then
+              printf '%s' "${STATUS}"
+              echo "${MERGED}/${TOTAL} PR(s) merged"
+              printf '%.0s-' {1..48}; echo
+              PREVIOUS_STATUS="${STATUS}"
+            fi
+
+            [ "${MERGED}" -eq "${TOTAL}" ] && break
             sleep 5
           done
 
       - name: Checkout repository ${{ matrix.repo }}
         run: |
-          git clone https://${{ secrets.GITEA_TOKEN }}@${{ secrets.GITEA_HOST }}/${{ github.repository_owner }}/${{ matrix.repo }} --recurse-submodules
+          git clone https://${{ secrets.GITEA_TOKEN }}@${{ secrets.GITEA_HOST }}/${{ github.repository_owner }}/${{ matrix.repo }}
           cd ${{ matrix.repo }}
 
       - name: Update submodules (DocSpace only)
         if: ${{ matrix.repo == 'DocSpace' }}
         working-directory: ${{ matrix.repo }}
         run: |
-          git pull --recurse-submodules
-          git submodule update --remote --merge
+          git submodule update --init --remote --checkout -- buildtools client server
+          git submodule update --init --remote --checkout -- tests/api-tests tests/e2e-tests tests/stress-tests
           if [ -n "$(git status --porcelain)" ]; then
             git config --global user.name "github-actions[bot]"
             git config --global user.email "github-actions[bot]@users.noreply.github.com"
@@ -355,7 +442,7 @@ jobs:
         
       - name: Create Release (DocSpace only)
         if: ${{ matrix.repo == 'DocSpace' }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           token: ${{ secrets.GH_TOKEN }}
           tag_name: ${{ env.VERSION }}
@@ -367,15 +454,16 @@ jobs:
   notify:
     name: Notify Release
     runs-on: ubuntu-latest
-    needs: [ release, extract-version, trigger_docker_release, trigger_packages_release ]
-    if: ${{ github.event.inputs.trigger_notify == 'true' }}
+    needs: [ config, release, trigger_docker_release, trigger_packages_release ]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.trigger_notify == 'true' }}
     env:
       GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
     steps:
       - name: Notify Release
         env:
-          VERSION: ${{ needs.extract-version.outputs.version }}
-          REPOS: "DocSpace DocSpace-client DocSpace-server DocSpace-buildtools"
+          VERSION: ${{ needs.config.outputs.version }}
+          REPOS: ${{ join(fromJson(needs.config.outputs.repos), ' ') }}
           DOCKER_RUN_ID: ${{ needs.trigger_docker_release.outputs.docker_run_id }}
           DEB_BUILD_NUMBER: ${{ needs.trigger_packages_release.outputs.deb_build_number }}
           RPM_BUILD_NUMBER: ${{ needs.trigger_packages_release.outputs.rpm_build_number }}
@@ -390,7 +478,7 @@ jobs:
             STATUS+=$'\n'"${EMOJI} [${REPO}](${{ github.server_url }}/${{ github.repository_owner }}/${REPO})"
           done
 
-          MESSAGE="\[${SUCCESS:-0}/$(echo $REPOS | wc -w)] ${{ github.ref_name }} → ${{ github.event.inputs.target_branches }} ${STATUS}"
+          MESSAGE="\[${SUCCESS:-0}/$(echo $REPOS | wc -w)] ${{ github.ref_name }} → ${TARGET_BRANCHES} ${STATUS}"
           if ${{ github.event.inputs.trigger_docker_release == 'true' }} || ${{ github.event.inputs.trigger_packages_release == 'true' }}; then
             MESSAGE+=$'\n'$'\n''Releases: '
             if ${{ github.event.inputs.trigger_docker_release == 'true' }}; then
@@ -409,37 +497,68 @@ jobs:
             -H "Content-Type: application/json" -d "${JSON_PAYLOAD}")
           echo "${TEAM_CHAT_RESPONSE}" | jq -e '.ok' > /dev/null || { echo "::error:: Error sending to TEAM CHAT - $(echo "${TEAM_CHAT_RESPONSE}" | jq -r '.description')" >&2; exit 1; }
 
-          if "${{ github.event.inputs.trigger_release }}" = "true" && ${{ github.event.inputs.trigger_docker_release == 'true' }} && ${{ github.event.inputs.trigger_packages_release == 'true' }}; then
+          if [[ "${{ github.event.inputs.trigger_release }}" == "true" && "${{ github.event.inputs.trigger_docker_release }}" == "true" && "${{ github.event.inputs.trigger_packages_release }}" == "true" ]]; then
             RELEASE_NOTIFICATION_CHAT_RESPONSE=$(curl -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_TOKEN }}/sendMessage" \
               -d chat_id=${{ secrets.TELEGRAM_RELEASE_NOTIFICATION_CHAT_ID }} -d parse_mode=Markdown \
-              -d "text=ONLYOFFICE DocSpace [${{ env.VERSION }}](${{ github.server_url }}/${{ github.repository }}/blob/master/CHANGELOG.md) for Docker, Linux and Windows has been released")
+              -d "text=ONLYOFFICE Apps [${{ env.VERSION }}](${{ github.server_url }}/${{ github.repository }}/blob/master/CHANGELOG.md) for Docker, Linux and Windows has been released")
             echo "${RELEASE_NOTIFICATION_CHAT_RESPONSE}" | jq -e '.ok' > /dev/null || { echo "::error:: Error sending to RELEASE NOTIFICATION CHAT - $(echo "${RELEASE_NOTIFICATION_CHAT_RESPONSE}" | jq -r '.description')" >&2; exit 1; }
           fi
 
   delete-branch:
     name: Delete release branch
-    needs: [ release, notify ]
-    if: ${{ github.event.inputs.delete_branch == 'true' }}
+    needs: [ config, release, notify ]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.delete_branch == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        repo: [ "DocSpace", "DocSpace-buildtools", "DocSpace-client", "DocSpace-server" ]
+        repo: ${{ fromJson(needs.config.outputs.repos) }}
     steps:
       - name: Delete release branch
         env:
           BRANCH: ${{ github.ref_name }}
         run: |
-          GITEA_API_URL="https://${{ secrets.GITEA_HOST }}/api/v1/repos/${{ github.repository_owner }}/${{ matrix.repo }}/branches/${BRANCH//\//%2F}"
-          if curl -sfH "Authorization: token ${{ secrets.GITEA_TOKEN }}" "${GITEA_API_URL}" -o /dev/null; then
-            RESPONSE=$(curl -s -w "%{http_code}" -o /tmp/delete_branch.json \
-              -X DELETE -H "Authorization: token ${{ secrets.GITEA_TOKEN }}" "${GITEA_API_URL}")
+          API_BASE="https://${{ secrets.GITEA_HOST }}/api/v1/repos/${{ github.repository_owner }}/${{ matrix.repo }}"
+          AUTH_HEADER="Authorization: token ${{ secrets.GITEA_TOKEN }}"
+          urlencode() { python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$1"; }
 
-            if [ "$RESPONSE" = "204" ]; then
+          PROTECTIONS=$(curl -sf -H "${AUTH_HEADER}" "${API_BASE}/branch_protections" || echo "[]")
+          SAVED=()
+          while IFS= read -r RULE; do
+            [[ -z "${RULE}" ]] && continue
+            if [[ "${BRANCH}" == ${RULE} ]]; then
+              CONFIG=$(jq -c --arg r "${RULE}" '.[] | select((.rule_name // .branch_name) == $r) | del(.id, .repo_id, .created_at, .updated_at)' <<< "${PROTECTIONS}")
+              if [[ -z "${CONFIG}" ]]; then
+                echo "::warning:: Could not extract config for rule '${RULE}', skipping" >&2
+                continue
+              fi
+              if curl -sf -X DELETE -H "${AUTH_HEADER}" "${API_BASE}/branch_protections/$(urlencode "${RULE}")" -o /dev/null; then
+                SAVED+=("${CONFIG}")
+                echo "Temporarily removed protection rule: '${RULE}'"
+              else
+                echo "::warning:: Failed to remove protection rule: '${RULE}'" >&2
+              fi
+            fi
+          done < <(jq -r '.[] | (.rule_name // .branch_name)' <<< "${PROTECTIONS}")
+
+          BRANCH_URL="${API_BASE}/branches/$(urlencode "${BRANCH}")"
+          if curl -sf -H "${AUTH_HEADER}" "${BRANCH_URL}" -o /dev/null; then
+            HTTP_CODE=$(curl -s -w "%{http_code}" -o /tmp/delete_branch.json -X DELETE -H "${AUTH_HEADER}" "${BRANCH_URL}")
+            if [ "${HTTP_CODE}" = "204" ]; then
               echo "Branch '${BRANCH}' successfully deleted in ${{ matrix.repo }}."
             else
-              MESSAGE=$(jq -r '.message // empty' /tmp/delete_branch.json 2>/dev/null)
-              echo "::error:: Failed to delete branch '${BRANCH}' in ${{ matrix.repo }} (HTTP $RESPONSE): ${MESSAGE:-Unknown error}" >&2
+              echo "::error:: Failed to delete branch '${BRANCH}' in ${{ matrix.repo }} (HTTP ${HTTP_CODE}): $(jq -r '.message // empty' /tmp/delete_branch.json 2>/dev/null)" >&2
             fi
           else
             echo "::warning:: Branch '${BRANCH}' not found in ${{ matrix.repo }}." >&2
+          fi
+
+          if [[ ${#SAVED[@]} -gt 0 ]]; then
+            for CONFIG in "${SAVED[@]}"; do
+              RULE=$(jq -r '.rule_name // .branch_name' <<< "${CONFIG}")
+              if curl -sf -X POST -H "${AUTH_HEADER}" -H "Content-Type: application/json" -d "${CONFIG}" "${API_BASE}/branch_protections" -o /dev/null; then
+                echo "Restored protection rule: '${RULE}'"
+              else
+                echo "::warning:: Failed to restore protection rule: '${RULE}'" >&2
+              fi
+            done
           fi
