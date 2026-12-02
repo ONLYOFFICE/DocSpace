@@ -63,14 +63,11 @@ jobs:
         env:
           BRANCH: ${{ github.ref_name }}
         run: |
-          if [[ "${BRANCH}" == "master" || "${BRANCH}" == "develop" ]]; then
-            echo "::error::Please use a release branch (e.g., release/1.2.3) for this workflow"
-            exit 1
-          fi
-          if [[ "${BRANCH##*/}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            version="${BASH_REMATCH[0]}"
+          # Only release/vX.X.X and hotfix/vX.X.X may publish; the whole name is checked, not only its last part
+          if [[ "${BRANCH}" =~ ^(release|hotfix)/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="${BASH_REMATCH[2]}"
           else
-            echo "::error::Invalid version: ${BRANCH##*/} (expected vX.X.X)"
+            echo "::error::Please use a release or hotfix branch (e.g., release/v1.2.3), not ${BRANCH}"
             exit 1
           fi
 
@@ -117,6 +114,7 @@ jobs:
     if: ${{ github.event.inputs.trigger_docker_release == 'true' }}
     name: Trigger Docker release
     runs-on: ubuntu-latest
+    environment: release
     needs: [ config, release ]
     outputs:
       docker_run_id: ${{ steps.docker_release.outputs.docker_run_id }}
@@ -148,6 +146,7 @@ jobs:
     if: ${{ github.event.inputs.trigger_packages_release == 'true' }}
     name: Trigger Packages release
     runs-on: ubuntu-latest
+    environment: release
     needs: [ config, release ]
     outputs:
       deb_build_number: ${{ steps.package_release.outputs.deb_build_number }}
@@ -210,6 +209,7 @@ jobs:
   create_and_merge_pr:
     name: Create/merge PRs ${{ matrix.repo }}
     runs-on: ubuntu-latest
+    environment: release
     needs: [ config ]
     env:
       TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
@@ -219,8 +219,12 @@ jobs:
     steps:
       - name: Set up Gitea CLI
         run: |
-          sudo curl -sL "https://dl.gitea.com/tea/0.11.1/tea-0.11.1-linux-amd64" -o /usr/bin/tea
-          sudo chmod +x /usr/bin/tea
+          # Pinned tea release, checked against its published sha256 before it gets the Gitea token
+          TEA_VERSION=0.11.1
+          TEA_SHA256=254b50cee2635715aa3bb4e121e6f722f318fcc0ae860c80ca3269049027d3fb
+          curl -fsSL --max-time 120 "https://dl.gitea.com/tea/${TEA_VERSION}/tea-${TEA_VERSION}-linux-amd64" -o "${RUNNER_TEMP}/tea"
+          echo "${TEA_SHA256}  ${RUNNER_TEMP}/tea" | sha256sum -c -
+          sudo install -m 0755 "${RUNNER_TEMP}/tea" /usr/bin/tea
           tea login add --url ${{ secrets.GITEA_HOST }} --token ${{ secrets.GITEA_TOKEN }}
 
       - name: Check branch existence
@@ -346,6 +350,7 @@ jobs:
     if: ${{ github.event.inputs.trigger_release == 'true' }}
     name: Release ${{ matrix.repo }}
     runs-on: ubuntu-latest
+    environment: release
     needs: [ config, create_and_merge_pr ]
     env:
       VERSION: ${{ needs.config.outputs.version }}
@@ -357,8 +362,12 @@ jobs:
     steps:
       - name: Set up Gitea CLI
         run: |
-          sudo curl -sL "https://dl.gitea.com/tea/0.11.1/tea-0.11.1-linux-amd64" -o /usr/bin/tea
-          sudo chmod +x /usr/bin/tea
+          # Pinned tea release, checked against its published sha256 before it gets the Gitea token
+          TEA_VERSION=0.11.1
+          TEA_SHA256=254b50cee2635715aa3bb4e121e6f722f318fcc0ae860c80ca3269049027d3fb
+          curl -fsSL --max-time 120 "https://dl.gitea.com/tea/${TEA_VERSION}/tea-${TEA_VERSION}-linux-amd64" -o "${RUNNER_TEMP}/tea"
+          echo "${TEA_SHA256}  ${RUNNER_TEMP}/tea" | sha256sum -c -
+          sudo install -m 0755 "${RUNNER_TEMP}/tea" /usr/bin/tea
           tea login add --url ${{ secrets.GITEA_HOST }} --token ${{ secrets.GITEA_TOKEN }}
 
       - name: Wait for all PR merges across repositories
@@ -454,6 +463,7 @@ jobs:
   notify:
     name: Notify Release
     runs-on: ubuntu-latest
+    environment: release
     needs: [ config, release, trigger_docker_release, trigger_packages_release ]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.trigger_notify == 'true' }}
     env:
@@ -509,7 +519,10 @@ jobs:
     needs: [ config, release, notify ]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.delete_branch == 'true' }}
     runs-on: ubuntu-latest
+    environment: release
     strategy:
+      # A failed deletion must not cancel the other repositories while their protection rules are removed
+      fail-fast: false
       matrix:
         repo: ${{ fromJson(needs.config.outputs.repos) }}
     steps:
@@ -523,6 +536,21 @@ jobs:
 
           PROTECTIONS=$(curl -sf -H "${AUTH_HEADER}" "${API_BASE}/branch_protections" || echo "[]")
           SAVED=()
+          # Put the removed protection rules back however the step ends, a failed restore fails the job
+          restore_protections() {
+            local STATUS=$? CONFIG RULE
+            for CONFIG in "${SAVED[@]}"; do
+              RULE=$(jq -r '.rule_name // .branch_name' <<< "${CONFIG}")
+              if curl -sf -X POST -H "${AUTH_HEADER}" -H "Content-Type: application/json" -d "${CONFIG}" "${API_BASE}/branch_protections" -o /dev/null; then
+                echo "Restored protection rule: '${RULE}'"
+              else
+                echo "::error:: Failed to restore protection rule: '${RULE}'" >&2
+                STATUS=1
+              fi
+            done
+            exit "${STATUS}"
+          }
+          trap restore_protections EXIT
           while IFS= read -r RULE; do
             [[ -z "${RULE}" ]] && continue
             if [[ "${BRANCH}" == ${RULE} ]]; then
@@ -547,18 +575,8 @@ jobs:
               echo "Branch '${BRANCH}' successfully deleted in ${{ matrix.repo }}."
             else
               echo "::error:: Failed to delete branch '${BRANCH}' in ${{ matrix.repo }} (HTTP ${HTTP_CODE}): $(jq -r '.message // empty' /tmp/delete_branch.json 2>/dev/null)" >&2
+              exit 1
             fi
           else
             echo "::warning:: Branch '${BRANCH}' not found in ${{ matrix.repo }}." >&2
-          fi
-
-          if [[ ${#SAVED[@]} -gt 0 ]]; then
-            for CONFIG in "${SAVED[@]}"; do
-              RULE=$(jq -r '.rule_name // .branch_name' <<< "${CONFIG}")
-              if curl -sf -X POST -H "${AUTH_HEADER}" -H "Content-Type: application/json" -d "${CONFIG}" "${API_BASE}/branch_protections" -o /dev/null; then
-                echo "Restored protection rule: '${RULE}'"
-              else
-                echo "::warning:: Failed to restore protection rule: '${RULE}'" >&2
-              fi
-            done
           fi
