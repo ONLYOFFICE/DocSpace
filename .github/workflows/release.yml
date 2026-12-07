@@ -221,9 +221,9 @@ jobs:
         run: |
           # Pinned tea release, checked against its published sha256 before it gets the Gitea token
           # renovate: datasource=gitea-releases depName=gitea/tea registryUrl=https://gitea.com extractVersion=^v(?<version>[0-9.]+)$
-          TEA_VERSION=0.11.1
+          TEA_VERSION=0.16.0
           # checksum: gitea/tea https://dl.gitea.com/tea/{{version}}/tea-{{version}}-linux-amd64
-          TEA_SHA256=254b50cee2635715aa3bb4e121e6f722f318fcc0ae860c80ca3269049027d3fb
+          TEA_SHA256=9c142c8a0b31485eea2387031c1c404f12b7141075eb4ffbd7ced49441590636
           curl -fsSL --max-time 120 "https://dl.gitea.com/tea/${TEA_VERSION}/tea-${TEA_VERSION}-linux-amd64" -o "${RUNNER_TEMP}/tea"
           echo "${TEA_SHA256}  ${RUNNER_TEMP}/tea" | sha256sum -c -
           sudo install -m 0755 "${RUNNER_TEMP}/tea" /usr/bin/tea
@@ -366,9 +366,9 @@ jobs:
         run: |
           # Pinned tea release, checked against its published sha256 before it gets the Gitea token
           # renovate: datasource=gitea-releases depName=gitea/tea registryUrl=https://gitea.com extractVersion=^v(?<version>[0-9.]+)$
-          TEA_VERSION=0.11.1
+          TEA_VERSION=0.16.0
           # checksum: gitea/tea https://dl.gitea.com/tea/{{version}}/tea-{{version}}-linux-amd64
-          TEA_SHA256=254b50cee2635715aa3bb4e121e6f722f318fcc0ae860c80ca3269049027d3fb
+          TEA_SHA256=9c142c8a0b31485eea2387031c1c404f12b7141075eb4ffbd7ced49441590636
           curl -fsSL --max-time 120 "https://dl.gitea.com/tea/${TEA_VERSION}/tea-${TEA_VERSION}-linux-amd64" -o "${RUNNER_TEMP}/tea"
           echo "${TEA_SHA256}  ${RUNNER_TEMP}/tea" | sha256sum -c -
           sudo install -m 0755 "${RUNNER_TEMP}/tea" /usr/bin/tea
