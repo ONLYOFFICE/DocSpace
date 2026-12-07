@@ -1,5 +1,8 @@
 name: Release Action
 
+# A dry run is marked in the run list, so it is not taken for a release
+run-name: "Release Action${{ inputs.dry_run && ' (dry run)' || '' }}"
+
 on:
   workflow_dispatch:
     inputs:
