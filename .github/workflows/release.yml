@@ -40,13 +40,24 @@ on:
         description: 'Delete release branch'
         required: true
         default: true
+      dry_run:
+        type: boolean
+        description: 'Dry run: check branches, conflicts, approvals and builds, change nothing'
+        required: true
+        default: false
 
 permissions: {}
+
+# Dispatches on the same branch run one after another, never at the same time
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   config:
     name: Configuration
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       repos: ${{ steps.set.outputs.repos }}
       version: ${{ steps.extract.outputs.version }}
@@ -110,44 +121,158 @@ jobs:
 
           echo "target_branches=$(IFS=,; echo "${BRANCHES[*]}")" >> "$GITHUB_OUTPUT"
 
+  preflight:
+    # Wrong build numbers must stop the release before the first merge, not after the tags
+    name: Check source builds
+    runs-on: ubuntu-latest
+    environment: release
+    needs: [ config ]
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.config.outputs.version }}
+      RELEASE_BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Check out the Docker build file of DocSpace-buildtools
+        if: ${{ github.event.inputs.trigger_docker_release == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The same repository and branch the Docker release is dispatched to
+          repository: ${{ github.repository }}-buildtools
+          ref: ${{ github.ref_name }}
+          sparse-checkout: install/docker/build
+          persist-credentials: false
+          path: buildtools
+
+      - name: Check the 4testing Docker images
+        if: ${{ github.event.inputs.trigger_docker_release == 'true' }}
+        working-directory: buildtools/install/docker
+        env:
+          DOCKER_BUILD_NUMBER: ${{ github.event.inputs.docker_version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          # release-docker.yaml takes its source images from this account by default
+          DOCKER_HUB_REPO: onlyoffice
+        run: |
+          SOURCE_TAG="${VERSION#v}.${DOCKER_BUILD_NUMBER}"
+          # The image list of release-docker.sh: every tag of the default bake group; the HCL never sees the Hub credentials
+          mapfile -t IMAGES < <(env -u DOCKERHUB_USERNAME -u DOCKERHUB_TOKEN REPO="${DOCKER_HUB_REPO}" DOCKER_IMAGE_PREFIX=4testing-apps DOCKER_TAG="${SOURCE_TAG}" \
+            docker buildx bake -f build/build.hcl --print | jq -r '.target[].tags[]')
+          [[ ${#IMAGES[@]} -gt 0 ]] || { echo "::error::No images found in build.hcl of ${RELEASE_BRANCH}"; exit 1; }
+
+          ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json"
+          MISSING=()
+          for IMAGE in "${IMAGES[@]}"; do
+            NAME="${IMAGE%:*}"
+            # The 4testing repositories are private, a pull token of the release account reads them
+            TOKEN=$(curl -fsS --max-time 30 --retry 3 -u "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}" \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${NAME}:pull" | jq -r '.token // empty') || TOKEN=""
+            [[ -n "${TOKEN}" ]] || { echo "::error::Docker Hub login failed for ${NAME}"; exit 1; }
+            # A HEAD request is not counted against the pull rate limit
+            CODE=$(curl -sS --max-time 30 --retry 3 --head -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${TOKEN}" -H "Accept: ${ACCEPT}" \
+              "https://registry-1.docker.io/v2/${NAME}/manifests/${SOURCE_TAG}") || CODE=000
+            case "${CODE}" in
+              200) ;;
+              404) MISSING+=("${IMAGE}") ;;
+              *) MISSING+=("${IMAGE} (HTTP ${CODE})") ;;
+            esac
+          done
+
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            # The full list goes to the log, the annotation names the first five
+            printf 'Missing: %s\n' "${MISSING[@]}"
+            echo "::error::Docker build ${SOURCE_TAG} is not complete, ${#MISSING[@]} of ${#IMAGES[@]} images are missing: ${MISSING[*]:0:5}$([[ ${#MISSING[@]} -gt 5 ]] && echo ' …')"
+            exit 1
+          fi
+          echo "All ${#IMAGES[@]} images of ${SOURCE_TAG} exist"
+
+      - name: Check the Jenkins package builds
+        if: ${{ github.event.inputs.trigger_packages_release == 'true' }}
+        env:
+          JENKINS_URL: ${{ secrets.JENKINS_URL }}
+          JENKINS_TOKEN: ${{ secrets.JENKINS_TOKEN }}
+          PACKAGE_BUILD_NUMBERS: ${{ github.event.inputs.package_build_numbers }}
+        run: |
+          # Every build to publish must exist, have succeeded and come from the release branch
+          IFS='/' read -r -a PARTS <<< "${PACKAGE_BUILD_NUMBERS}"
+          TYPES=(deb rpm exe)
+          FAILED=0
+          for INDEX in 0 1 2; do
+            TYPE="${TYPES[INDEX]}"
+            BUILD_NUM="${PARTS[INDEX]//[[:space:]]/}"
+            [[ -z "${BUILD_NUM}" || "${BUILD_NUM}" == 0 || "${BUILD_NUM}" == none ]] && continue
+            JOB="appserver.${TYPE} #${BUILD_NUM}"
+            CODE=$(curl -gsS --max-time 60 --retry 3 -o "${RUNNER_TEMP}/build.json" -w '%{http_code}' -u "${JENKINS_TOKEN}" \
+              "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/api/json?tree=result,building,actions[parameters[name,value]]") || CODE=000
+            if [[ "${CODE}" != 200 ]]; then
+              echo "::error::[${TYPE}] ${JOB} not found (HTTP ${CODE})"; FAILED=1; continue
+            fi
+            RESULT=$(jq -r 'if .building then "still running" else (.result // "unknown") end' "${RUNNER_TEMP}/build.json")
+            if [[ "${RESULT}" != SUCCESS ]]; then
+              echo "::error::[${TYPE}] ${JOB} is ${RESULT}, not SUCCESS"; FAILED=1; continue
+            fi
+            # deb/rpm name them BRANCH_*, exe *_GIT_BRANCH, all with a bare name; a hand-typed origin/ or refs/heads/ prefix is dropped
+            BRANCHES=$(jq -r '[.actions[]?.parameters[]? | select(.name | test("BRANCH")) | .value | strings | gsub("^\\s+|\\s+$"; "") | sub("^(origin|refs/heads)/"; "")]
+              | unique | join(" ")' "${RUNNER_TEMP}/build.json")
+            if [[ -z "${BRANCHES}" ]]; then
+              echo "::warning::[${TYPE}] ${JOB} has no branch parameters, its source branch is not checked"
+            elif [[ "${BRANCHES}" != "${RELEASE_BRANCH}" ]]; then
+              echo "::error::[${TYPE}] ${JOB} was built from ${BRANCHES}, not ${RELEASE_BRANCH}"; FAILED=1; continue
+            fi
+            echo "[${TYPE}] ${JOB}: SUCCESS from ${RELEASE_BRANCH}"
+          done
+          exit "${FAILED}"
+
   trigger_docker_release:
-    if: ${{ github.event.inputs.trigger_docker_release == 'true' }}
+    if: ${{ github.event.inputs.trigger_docker_release == 'true' && github.event.inputs.dry_run != 'true' }}
     name: Trigger Docker release
     runs-on: ubuntu-latest
     environment: release
     needs: [ config, release ]
+    timeout-minutes: 10
     outputs:
       docker_run_id: ${{ steps.docker_release.outputs.docker_run_id }}
     env:
       GH_TOKEN: ${{ secrets.GH_TOKEN }}
       VERSION: ${{ needs.config.outputs.version }}
       DOCKER_BUILD_NUMBER: ${{ github.event.inputs.docker_version }}
+      BUILDTOOLS_REPO: ${{ github.repository }}-buildtools
+      RELEASE_BRANCH: ${{ github.ref_name }}
     steps:
       - name: Trigger Docker release
         id: docker_release
         run: |
-          DOCKER_VERSION="${VERSION#v}.1"
+          export RELEASE_VERSION="${VERSION#v}.1"
+          WORKFLOW="repos/${BUILDTOOLS_REPO}/actions/workflows/release-docker.yaml"
 
-          WORKFLOW_ID=$(gh api repos/${{ github.repository }}-buildtools/actions/workflows \
-            --jq '.workflows[] | select(.path == ".github/workflows/release-docker.yaml") | .id')
+          # Runs created before this moment (minus clock skew) belong to someone else
+          START=$(date -u -d '-2 minutes' +%Y-%m-%dT%H:%M:%SZ)
+          gh api "${WORKFLOW}/dispatches" -X POST \
+            -f "ref=${RELEASE_BRANCH}" -f "inputs[release_version]=${RELEASE_VERSION}" -f "inputs[source_version]=${VERSION#v}.${DOCKER_BUILD_NUMBER}"
 
-          gh api /repos/${{ github.repository }}-buildtools/actions/workflows/${WORKFLOW_ID}/dispatches -X POST \
-            -f "ref=${{ github.ref_name }}" -f "inputs[release_version]=${DOCKER_VERSION}" -f "inputs[source_version]=${VERSION#v}.${DOCKER_BUILD_NUMBER}"
-
-          until [ -n "${DOCKER_RUN_ID}" ]; do
-            DOCKER_RUN_ID=$(gh api repos/${{ github.repository }}-buildtools/actions/runs \
-              --jq '.workflow_runs[] | select(.workflow_id=='"${WORKFLOW_ID}"' and (.status=="in_progress" or .status=="queued")) | .id' | head -n 1)
-            sleep 5
+          # Find the run of this dispatch by branch, time and the release version in its run-name
+          DOCKER_RUN_ID=""
+          DEADLINE=$((SECONDS + 300))
+          while [[ -z "${DOCKER_RUN_ID}" ]] && (( SECONDS < DEADLINE )); do
+            sleep 10
+            DOCKER_RUN_ID=$(gh api -X GET "${WORKFLOW}/runs" -f event=workflow_dispatch -f "branch=${RELEASE_BRANCH}" -f "created=>=${START}" \
+              --jq '[.workflow_runs[] | select(.display_title | contains("[" + $ENV.RELEASE_VERSION + "]"))] | sort_by(.created_at) | last | .id // empty') || true
           done
 
-          echo "docker_run_id=${DOCKER_RUN_ID}" >> $GITHUB_OUTPUT
+          if [[ -n "${DOCKER_RUN_ID}" ]]; then
+            echo "Docker release run: ${{ github.server_url }}/${BUILDTOOLS_REPO}/actions/runs/${DOCKER_RUN_ID}"
+          else
+            echo "::warning::Docker release was dispatched, but its run was not found within 300s"
+          fi
+          echo "docker_run_id=${DOCKER_RUN_ID}" >> "$GITHUB_OUTPUT"
 
   trigger_packages_release:
-    if: ${{ github.event.inputs.trigger_packages_release == 'true' }}
+    if: ${{ github.event.inputs.trigger_packages_release == 'true' && github.event.inputs.dry_run != 'true' }}
     name: Trigger Packages release
     runs-on: ubuntu-latest
     environment: release
     needs: [ config, release ]
+    timeout-minutes: 30
     outputs:
       deb_build_number: ${{ steps.package_release.outputs.deb_build_number }}
       rpm_build_number: ${{ steps.package_release.outputs.rpm_build_number }}
@@ -165,13 +290,13 @@ jobs:
           # Trigger a Jenkins job and print the number of the exact build created from its queue item
           trigger_build(){
             local URL="$1" HEADERS ITEM_ID RESPONSE BUILD_NUMBER DEADLINE
-            HEADERS=$(curl -fsS -D - -o /dev/null -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${URL}") || return 1
+            HEADERS=$(curl -fsS --max-time 60 -D - -o /dev/null -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${URL}") || return 1
             ITEM_ID=$(grep -ioE '/queue/item/[0-9]+' <<< "${HEADERS}" | grep -oE '[0-9]+' | head -n 1)
             [[ -n "${ITEM_ID}" ]] || { echo "Queue item is missing in the response headers" >&2; return 1; }
 
             DEADLINE=$((SECONDS + 300))
             while (( SECONDS < DEADLINE )); do
-              RESPONSE=$(curl -fsS -u "${JENKINS_TOKEN}" "${JENKINS_URL}/queue/item/${ITEM_ID}/api/json") || return 1
+              RESPONSE=$(curl -fsS --max-time 60 -u "${JENKINS_TOKEN}" "${JENKINS_URL}/queue/item/${ITEM_ID}/api/json") || return 1
               [[ $(jq -r '.cancelled // false' <<< "${RESPONSE}") == true ]] && { echo "Queue item ${ITEM_ID} was cancelled" >&2; return 1; }
               BUILD_NUMBER=$(jq -r '.executable.number // empty' <<< "${RESPONSE}")
               [[ -n "${BUILD_NUMBER}" ]] && { echo "${BUILD_NUMBER}"; return 0; }
@@ -190,10 +315,15 @@ jobs:
             
             PUBLISH_JOB=$([ "$TYPE" = "exe" ] && echo "production.docspace.${TYPE}.publish" || echo "production.${TYPE}.publish")
 
-            curl -fsS -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/toggleLogKeep" -o /dev/null
-            [[ $(jq -r '.keepLog' <<< "$(curl -fsS -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/api/json")") == true ]] || echo "::error:: [${TYPE}] LogKeep not applied"
-            curl -fsS -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/submitDescription" -o /dev/null
-            [[ $(jq -r '.description' <<< "$(curl -fsS -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}/api/json")") != "" ]] || echo "::error:: [${TYPE}] Description not set"
+            BUILD_URL="${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}"
+            # toggleLogKeep flips the flag: call it only on a build read as not kept, never after a failed read
+            KEEP=$(curl -fsS --max-time 60 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json" | jq -r '.keepLog') || KEEP=""
+            if [[ "${KEEP}" == false ]]; then
+              curl -fsS --max-time 60 -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${BUILD_URL}/toggleLogKeep" -o /dev/null
+            fi
+            [[ $(jq -r '.keepLog' <<< "$(curl -fsS --max-time 60 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json")") == true ]] || echo "::error:: [${TYPE}] LogKeep not applied"
+            curl -fsS --max-time 60 -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${BUILD_URL}/submitDescription" -o /dev/null
+            [[ $(jq -r '.description' <<< "$(curl -fsS --max-time 60 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json")") != "" ]] || echo "::error:: [${TYPE}] Description not set"
 
             if PUBLISH_BUILD_NUMBER=$(trigger_build "${JENKINS_URL}/job/${PUBLISH_JOB}/$([ "${TYPE}" = "exe" ] && echo "build" || echo "buildWithParameters")"); then
               echo "[${TYPE}] Build #${PUBLISH_BUILD_NUMBER} started"
@@ -210,150 +340,428 @@ jobs:
     name: Create/merge PRs ${{ matrix.repo }}
     runs-on: ubuntu-latest
     environment: release
-    needs: [ config ]
+    needs: [ config, preflight ]
+    # A dry run reports the PRs even when a build check failed; a real run never merges after one
+    if: ${{ !cancelled() && needs.config.result == 'success' && (needs.preflight.result == 'success' || github.event.inputs.dry_run == 'true') }}
+    # Up to two minutes of mergeability wait per PR on top of the clone
+    timeout-minutes: 30
     env:
       TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
+      RELEASE_BRANCH: ${{ github.ref_name }}
+      VERSION: ${{ needs.config.outputs.version }}
+      DRY_RUN: ${{ github.event.inputs.dry_run }}
+      OWNER: ${{ github.repository_owner }}
+      REPO_NAME: ${{ matrix.repo }}
+      GITEA_HOST: ${{ secrets.GITEA_HOST }}
+      GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
     strategy:
+      # A failure in one repository must not cancel the others in the middle of their merges
+      fail-fast: false
       matrix:
         repo: ${{ fromJson(needs.config.outputs.repos) }}
     steps:
-      - name: Set up Gitea CLI
-        run: |
-          # Pinned tea release, checked against its published sha256 before it gets the Gitea token
-          # renovate: datasource=gitea-releases depName=gitea/tea registryUrl=https://gitea.com extractVersion=^v(?<version>[0-9.]+)$
-          TEA_VERSION=0.16.0
-          # checksum: gitea/tea https://dl.gitea.com/tea/{{version}}/tea-{{version}}-linux-amd64
-          TEA_SHA256=9c142c8a0b31485eea2387031c1c404f12b7141075eb4ffbd7ced49441590636
-          curl -fsSL --max-time 120 "https://dl.gitea.com/tea/${TEA_VERSION}/tea-${TEA_VERSION}-linux-amd64" -o "${RUNNER_TEMP}/tea"
-          echo "${TEA_SHA256}  ${RUNNER_TEMP}/tea" | sha256sum -c -
-          sudo install -m 0755 "${RUNNER_TEMP}/tea" /usr/bin/tea
-          tea login add --url ${{ secrets.GITEA_HOST }} --token ${{ secrets.GITEA_TOKEN }}
-
       - name: Check branch existence
         run: |
+          REPO_URL="https://${GITEA_TOKEN}@${GITEA_HOST}/${OWNER}/${REPO_NAME}"
           check_branch(){
-            GIT_OUTPUT=$(git ls-remote --heads "https://${{ secrets.GITEA_TOKEN }}@${{ secrets.GITEA_HOST }}/${{ github.repository_owner }}/${{ matrix.repo }}" "refs/heads/${1%\*}*")
-            [[ -z ${GIT_OUTPUT} ]] && { echo "::error::Branch '$1' does not exist in repository ${{ matrix.repo }}"; [[ $1 == changelog/* ]] && return 0 || return 1; }
-            BRANCH_NAME=$(awk '{ sub("refs/heads/","",$2); print $2 }' <<<"$GIT_OUTPUT" | sort -V | tail -n1)
-            echo "Branch $BRANCH_NAME found"
-            [[ ${1} == changelog/* ]] && echo "CHANGELOG_BRANCH=${BRANCH_NAME}" >> "$GITHUB_ENV" || true
+            # Exact name, so a longer branch such as master-old cannot stand in for master
+            if [[ -z $(git ls-remote --heads "${REPO_URL}" "refs/heads/$1") ]]; then
+              echo "::error::Branch '$1' does not exist in repository ${REPO_NAME}"
+              return 1
+            fi
+            echo "Branch $1 found"
+          }
+
+          # The changelog of this minor version: the highest changelog/vX.Y.Z not above the release, hotfixes reuse it
+          find_changelog(){
+            local MINOR="${VERSION%.*}" NAME REFS CANDIDATES=()
+            REFS=$(git ls-remote --heads "${REPO_URL}" "refs/heads/changelog/${MINOR}.*") \
+              || { echo "::error::Failed to list the changelog branches of ${REPO_NAME}"; return 1; }
+            while read -r NAME; do
+              # Skip names that are not plain versions and versions above this release
+              [[ "${NAME}" =~ ^changelog/${MINOR//./\\.}\.[0-9]+$ ]] || continue
+              [[ $(printf '%s\n%s\n' "${NAME#changelog/}" "${VERSION}" | sort -V | tail -n1) == "${VERSION}" ]] || continue
+              CANDIDATES+=("${NAME}")
+            done < <(awk '{ sub("refs/heads/","",$2); print $2 }' <<< "${REFS}")
+            if [[ ${#CANDIDATES[@]} -eq 0 ]]; then
+              echo "::warning::No changelog/${MINOR}.* branch for ${VERSION} in ${REPO_NAME}, the changelog is not merged"
+              return 0
+            fi
+            NAME=$(printf '%s\n' "${CANDIDATES[@]}" | sort -V | tail -n1)
+            echo "Changelog branch ${NAME} found"
+            echo "CHANGELOG_BRANCH=${NAME}" >> "$GITHUB_ENV"
           }
 
           IFS=',' read -ra BRANCHES <<< "${TARGET_BRANCHES}"
-          for BRANCH in "${{ github.ref_name }}" "${BRANCHES[@]}"; do
+          for BRANCH in "${RELEASE_BRANCH}" "${BRANCHES[@]}"; do
             check_branch "$BRANCH" || exit 1
           done
-          [ "${{ matrix.repo }}" = "DocSpace" ] && check_branch 'changelog/*' || true
+          if [[ "${REPO_NAME}" == "DocSpace" ]]; then find_changelog; fi
 
       - name: Check commits difference
         run: |
-          git clone https://${{ secrets.GITEA_TOKEN }}@${{ secrets.GITEA_HOST }}/${{ github.repository_owner }}/${{ matrix.repo }}
-          cd ${{ matrix.repo }} && git fetch --quiet --all
+          # Commits only, no trees or blobs: enough for history checks and fast even for DocSpace-client
+          git clone --quiet --bare --filter=tree:0 "https://${GITEA_TOKEN}@${GITEA_HOST}/${OWNER}/${REPO_NAME}" repo.git
+
+          # True when merging head changes no file in base: head's tree equals the merge base's or base's own
+          brings_nothing(){
+            local HEAD="$1" BASE="$2" MERGE_BASE TREE
+            MERGE_BASE=$(git -C repo.git merge-base "${HEAD}" "${BASE}") || return 1
+            TREE=$(git -C repo.git log -1 --format=%T "${HEAD}")
+            [[ "${TREE}" == "$(git -C repo.git log -1 --format=%T "${MERGE_BASE}")" || "${TREE}" == "$(git -C repo.git log -1 --format=%T "${BASE}")" ]]
+          }
+
+          # True when merging head would leave base's files as they are, e.g. a branch squash-merged before without new changes
+          merge_changes_nothing(){
+            local RESULT
+            RESULT=$(git -C repo.git merge-tree --write-tree "$2" "$1" 2>/dev/null) || return 1
+            [[ "${RESULT%%$'\n'*}" == "$(git -C repo.git rev-parse "$2^{tree}")" ]]
+          }
 
           check_commits_difference(){
-            HEAD=$1; BASE=$2; FLAG=${3}
-            COMMITS=$(git log origin/${BASE}..origin/${HEAD} --oneline)
-            if [ -z "$COMMITS" ]; then
+            local HEAD=$1 BASE=$2 FLAG=$3 STYLE=${4:-merge}
+            if [[ $(git -C repo.git rev-list --count "refs/heads/${BASE}..refs/heads/${HEAD}") -eq 0 ]]; then
               echo "::warning::No changes between '${HEAD}' and '${BASE}'. Skipping PR."
-              echo "${FLAG}=true" >> $GITHUB_ENV
+              echo "${FLAG}=true" >> "$GITHUB_ENV"
+            elif brings_nothing "refs/heads/${HEAD}" "refs/heads/${BASE}"; then
+              # Only merge commits without file changes: such a PR would be empty
+              echo "::warning::'${HEAD}' changes no files in '${BASE}'. Skipping the empty PR."
+              echo "${FLAG}=true" >> "$GITHUB_ENV"
+            elif [[ "${STYLE}" == squash ]] && merge_changes_nothing "refs/heads/${HEAD}" "refs/heads/${BASE}"; then
+              # Squashed commits never enter base's history, so only the merge result shows the branch is already in
+              echo "::warning::'${HEAD}' is already in '${BASE}'. Skipping the empty PR."
+              echo "${FLAG}=true" >> "$GITHUB_ENV"
             fi
           }
 
           sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
           IFS=',' read -ra BRANCHES <<< "${TARGET_BRANCHES}"
           for BRANCH in "${BRANCHES[@]}"; do
-            check_commits_difference "${{ github.ref_name }}" "${BRANCH}" "SKIP_PR_$(sanitize <<<"$BRANCH")"
+            check_commits_difference "${RELEASE_BRANCH}" "${BRANCH}" "SKIP_PR_$(sanitize <<<"$BRANCH")"
           done
 
-          if [[ -n "${{ env.CHANGELOG_BRANCH }}" ]]; then
-            check_commits_difference "${{ env.CHANGELOG_BRANCH }}" "master" "SKIP_PR_$(sanitize <<<"${{ env.CHANGELOG_BRANCH }}")"
+          if [[ -n "${CHANGELOG_BRANCH:-}" ]]; then
+            check_commits_difference "${CHANGELOG_BRANCH}" "master" "SKIP_PR_$(sanitize <<<"${CHANGELOG_BRANCH}")" squash
           fi
 
-      - name: Create Pull Request
+      - name: Create and merge Pull Requests
         run: |
-          REPO="${{ github.repository_owner }}/${{ matrix.repo }}"
+          API="https://${GITEA_HOST}/api/v1/repos/${OWNER}/${REPO_NAME}"
 
-          create_pr() {
-            local HEAD="$1" BASE="$2" FLAG="$3"
-            [[ "${!FLAG}" == "true" ]] && { echo "↷ Skip ${HEAD} → ${BASE} (${FLAG}=true)"; return; }
-            echo ">>> Creating PR: head='${HEAD}' → base='${BASE}'"
+          # Call the Gitea API; only reads are retried, a write is sent once and checked by the caller
+          gitea_api(){
+            local METHOD="$1" ENDPOINT="$2" DATA="${3:-}"
+            local ARGS=(-fsS --max-time 60 -X "${METHOD}" -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json")
+            if [[ "${METHOD}" == GET ]]; then ARGS+=(--retry 3 --retry-delay 5); fi
+            if [[ -n "${DATA}" ]]; then ARGS+=(--data "${DATA}"); fi
+            curl "${ARGS[@]}" "${API}${ENDPOINT}"
+          }
 
-            EXISTING=$(tea pr list --login "${{ secrets.GITEA_HOST }}" \
-              --repo "${REPO}" --state open --fields index,head,base --output json \
-              | jq -r --arg H "${HEAD}" --arg B "${BASE}" '.[] | select(.head == $H and .base == $B) | .index')
+          # Print the number of the open PR from head to base in this repository, nothing when there is none
+          find_open_pr(){
+            local HEAD="$1" BASE="$2" PAGE=1 PRS NUMBER
+            while :; do
+              PRS=$(gitea_api GET "/pulls?state=open&limit=50&page=${PAGE}") || return 1
+              NUMBER=$(jq -r --arg H "${HEAD}" --arg B "${BASE}" \
+                'first(.[] | select(.head.ref == $H and .base.ref == $B and .head.repo_id == .base.repo_id) | .number) // empty' <<< "${PRS}")
+              if [[ -n "${NUMBER}" || $(jq length <<< "${PRS}") -lt 50 ]]; then echo "${NUMBER}"; return 0; fi
+              PAGE=$((PAGE + 1))
+            done
+          }
 
-            if [[ -n "${EXISTING}" ]]; then
-              echo "→ PR #${EXISTING} already exists for ${HEAD} → ${BASE}."
+          # Record a PR that needs a person: an approval required by branch protection, a conflict or a refused merge
+          manual_merge(){
+            local NUMBER="$1" HEAD="$2" BASE="$3" REASON
+            # A bare CR would start a new workflow command in the log, brackets would forge summary links
+            REASON=$(tr '\r\n|[]()' '  /    ' <<< "$4")
+            echo "::warning title=Manual merge required::${REPO_NAME} ${HEAD} → ${BASE}: ${REASON} https://${GITEA_HOST}/${OWNER}/${REPO_NAME}/pulls/${NUMBER}"
+            MANUAL+=("| ${REPO_NAME} | ${HEAD} → ${BASE} | [#${NUMBER}](https://${GITEA_HOST}/${OWNER}/${REPO_NAME}/pulls/${NUMBER}) | ${REASON} |")
+          }
+
+          process_pr(){
+            local HEAD="$1" BASE="$2" FLAG="$3" STYLE="$4" NUMBER BODY PR MERGEABLE HEAD_SHA DEADLINE CODE MERGED
+            [[ "${!FLAG:-}" == "true" ]] && { echo "↷ Skip ${HEAD} → ${BASE} (${FLAG}=true)"; return 0; }
+            echo ">>> ${HEAD} → ${BASE}"
+
+            NUMBER=$(find_open_pr "${HEAD}" "${BASE}") || NUMBER=""
+            if [[ -n "${NUMBER}" ]]; then
+              echo "PR #${NUMBER} already exists"
             else
-              tea pr create --login "${{ secrets.GITEA_HOST }}" --repo "${REPO}" --base "${BASE}" --head "${HEAD}" \
-                -t "Merge ${HEAD} into ${BASE}" \
-                --description "Automatically created by Release Action" \
-                || echo "::error:: Failed to create PR for ${HEAD} → ${BASE}"
+              BODY=$(jq -nc --arg H "${HEAD}" --arg B "${BASE}" \
+                '{head: $H, base: $B, title: "Merge \($H) into \($B)", body: "Automatically created by Release Action"}')
+              NUMBER=$(gitea_api POST "/pulls" "${BODY}" | jq -r '.number // empty') || NUMBER=""
+              # A failed request may still have created the PR, so look it up once more
+              [[ -n "${NUMBER}" ]] || NUMBER=$(find_open_pr "${HEAD}" "${BASE}") || NUMBER=""
+              [[ -n "${NUMBER}" ]] || { echo "::error::Failed to create PR ${HEAD} → ${BASE} in ${REPO_NAME}"; FAILED=1; return 0; }
+              echo "PR #${NUMBER} created"
             fi
+
+            # Gitea checks mergeability in the background and reports false until the check ends, the same as a conflict
+            DEADLINE=$((SECONDS + 120))
+            HEAD_SHA=""
+            while :; do
+              if PR=$(gitea_api GET "/pulls/${NUMBER}"); then
+                MERGEABLE=$(jq -r '.mergeable' <<< "${PR}")
+                HEAD_SHA=$(jq -r '.head.sha // empty' <<< "${PR}")
+              fi
+              if [[ "${MERGEABLE:-}" == true ]] || (( SECONDS >= DEADLINE )); then break; fi
+              sleep 5
+            done
+            # Without the head commit the merge could not be pinned against a late push
+            if [[ -z "${HEAD_SHA}" ]]; then
+              manual_merge "${NUMBER}" "${HEAD}" "${BASE}" "could not read the PR state before merging"
+              return 0
+            fi
+            # Still false after the wait: try the merge anyway, Gitea refuses a real conflict and says why
+            [[ "${MERGEABLE}" == true ]] || echo "PR #${NUMBER} still reports not mergeable, trying the merge anyway"
+
+            # The release branch must survive this merge: the next target's PR still needs it
+            # head_commit_id makes Gitea refuse the merge if the branch moved after the check
+            BODY=$(jq -nc --arg S "${STYLE}" --arg T "Merge ${HEAD} into ${BASE}" --arg C "${HEAD_SHA}" \
+              '{Do: $S, MergeTitleField: $T, delete_branch_after_merge: false} + (if $C == "" then {} else {head_commit_id: $C} end)')
+            rm -f "${RUNNER_TEMP}/merge.json"
+            CODE=$(curl -sS --max-time 120 -o "${RUNNER_TEMP}/merge.json" -w '%{http_code}' -X POST \
+              -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json" --data "${BODY}" \
+              "${API}/pulls/${NUMBER}/merge") || CODE=000
+            # A timed out request may still be merging on the server: give it a minute before asking a person
+            MERGED=false
+            DEADLINE=$((SECONDS + 60))
+            while :; do
+              if [[ "${CODE}" == 200 || $(gitea_api GET "/pulls/${NUMBER}" | jq -r '.merged') == true ]]; then MERGED=true; break; fi
+              if [[ "${CODE}" != 000 ]] || (( SECONDS >= DEADLINE )); then break; fi
+              sleep 5
+            done
+            if [[ "${MERGED}" == true ]]; then
+              echo "PR #${NUMBER} merged"
+            else
+              manual_merge "${NUMBER}" "${HEAD}" "${BASE}" "merge refused, HTTP ${CODE}: $(jq -r '.message // empty' "${RUNNER_TEMP}/merge.json" 2>/dev/null || true)"
+            fi
+          }
+
+          # Report what a real run would do with this PR; reads only, the clone of the previous step answers conflicts
+          dry_run_report(){
+            local HEAD="$1" BASE="$2" FLAG="$3" NUMBER ACTION CHECKS FILES CODE RULE COUNT
+            if [[ "${!FLAG:-}" == "true" ]]; then
+              ROWS+=("| ${HEAD} → ${BASE} | skip | nothing to merge |")
+              return 0
+            fi
+            if NUMBER=$(find_open_pr "${HEAD}" "${BASE}"); then
+              ACTION=$([[ -n "${NUMBER}" ]] && echo "merge PR #${NUMBER}" || echo "create and merge a PR")
+            else
+              ACTION="create or merge a PR (open PRs could not be listed)"
+            fi
+
+            # Exit 1 lists the conflicted files after the tree id
+            if FILES=$(git -C repo.git -c core.quotePath=false merge-tree --write-tree --name-only --no-messages "refs/heads/${BASE}" "refs/heads/${HEAD}"); then
+              CHECKS="no conflicts"
+            else
+              CODE=$?
+              if [[ "${CODE}" -eq 1 ]]; then
+                CHECKS="conflicted files: $(($(wc -l <<< "${FILES}") - 1)), $(awk 'NR > 1 && NR <= 6' <<< "${FILES}" | paste -sd ' ')"
+              else
+                CHECKS="conflict check failed"
+              fi
+            fi
+
+            if [[ -z "${PROTECTIONS}" ]]; then
+              CHECKS+=", approvals unknown"
+            else
+              while IFS=$'\t' read -r RULE COUNT; do
+                # An exact rule comes first, then globs such as release/*; unlike Gitea, the bash * also crosses /
+                [[ -n "${RULE}" && "${BASE}" == ${RULE} ]] || continue
+                [[ "${COUNT}" -gt 0 ]] && CHECKS+=", approvals required: ${COUNT}"
+                break
+              done < <(jq -r --arg B "${BASE}" 'if type == "array" then . else [] end | sort_by((.rule_name // .branch_name) != $B) | .[]
+                | [(.rule_name // .branch_name), (.required_approvals // 0)] | @tsv' <<< "${PROTECTIONS}")
+            fi
+
+            # A bare CR would start a new workflow command in the log, brackets and pipes would break the table
+            CHECKS=$(printf '%s' "${CHECKS}" | tr '\r\n|[]()' '  /    ')
+            echo "${HEAD} → ${BASE}: ${ACTION}; ${CHECKS}"
+            ROWS+=("| ${HEAD} → ${BASE} | ${ACTION} | ${CHECKS} |")
           }
 
           sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
           IFS=, read -ra BRANCHES <<< "${TARGET_BRANCHES}"
-          for BASE in "${BRANCHES[@]}"; do
-            create_pr "${{ github.ref_name }}" "$BASE" "SKIP_PR_$(sanitize <<<"$BASE")"
-          done
 
-          if [[ -n "${{ env.CHANGELOG_BRANCH }}" ]]; then
-            create_pr "${{ env.CHANGELOG_BRANCH }}" "master" "SKIP_PR_$(sanitize <<<"${{ env.CHANGELOG_BRANCH }}")"
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            ROWS=()
+            PROTECTIONS=$(gitea_api GET "/branch_protections") || PROTECTIONS=""
+            for BASE in "${BRANCHES[@]}"; do
+              dry_run_report "${RELEASE_BRANCH}" "${BASE}" "SKIP_PR_$(sanitize <<<"$BASE")"
+            done
+            if [[ -n "${CHANGELOG_BRANCH:-}" ]]; then
+              dry_run_report "${CHANGELOG_BRANCH}" "master" "SKIP_PR_$(sanitize <<<"${CHANGELOG_BRANCH}")"
+            fi
+            {
+              echo "### ${REPO_NAME}: dry run, nothing was created or merged"
+              echo
+              echo "| Branches | Action | Checks |"
+              echo "|---|---|---|"
+              printf '%s\n' "${ROWS[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
 
-      - name: Auto merge Pull Request
-        if: ${{ env.SKIP_PR != 'true' || env.SKIP_PR_DEVELOP != 'true' || env.SKIP_PR_CHANGELOG != 'true' }}
-        run: |
-          REPO="${{ github.repository_owner }}/${{ matrix.repo }}"
-
-          merge() {
-            HEAD="$1"; BASE="$2"; FLAG="$3"; MERGE_STYLE="${4:-merge}"
-            [[ "${!FLAG}" == "true" ]] && { echo "↷ Skip ${HEAD} → ${BASE} (${FLAG}=true)"; return; }
-            echo ">>> Processing PR: head='$HEAD' → base='${BASE}' in ${REPO}"
-            PR_NUMBER=$(timeout 60 bash -c "
-              while :; do
-                num=\$(tea pr list --login \"${{ secrets.GITEA_HOST }}\" \
-                  --repo \"${REPO}\" --state open --fields index,head,base --output json \
-                  | jq -r --arg H \"${HEAD}\" --arg B \"${BASE}\" '.[] | select(.head==\$H and .base==\$B) | .index')
-                [[ -n \$num && \$num != UNKNOWN ]] && { echo \$num; exit; }
-                sleep 2
-              done
-            ")
-
-            if [[ -z "$PR_NUMBER" ]]; then
-              echo "::error:: Failed to find open PR for head='$HEAD' → base='${BASE}'"
-              exit 1
-            fi
-
-            MERGEABLE=$(tea pr list --login "${{ secrets.GITEA_HOST }}" --repo "${REPO}" \
-              --state all --fields index,mergeable --output json \
-              | jq -r --arg PR "$PR_NUMBER" '.[] | select(.index==$PR) | .mergeable')
-
-            if [[ "$MERGEABLE" == "true" ]]; then
-              tea pr merge --login "${{ secrets.GITEA_HOST }}" --repo "${REPO}" --style "${MERGE_STYLE}" --title  "Merge ${HEAD} into ${BASE}" "${PR_NUMBER}" \
-                || echo "::error:: Failed to merge PR #${PR_NUMBER} for ${HEAD} → ${BASE}"
-            else
-              echo "::warning:: PR #$PR_NUMBER is not mergeable or has conflicts."
-            fi
-          }
-
-          sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
-          IFS=, read -ra BRANCHES <<<"${TARGET_BRANCHES}"
+          FAILED=0
+          MANUAL=()
           for BASE in "${BRANCHES[@]}"; do
-            merge "${{ github.ref_name }}" "$BASE" "SKIP_PR_$(sanitize <<<"$BASE")"
+            process_pr "${RELEASE_BRANCH}" "${BASE}" "SKIP_PR_$(sanitize <<<"$BASE")" merge
           done
 
-          if [[ -n "${{ env.CHANGELOG_BRANCH }}" ]]; then
-            merge "${{ env.CHANGELOG_BRANCH }}" "master" "SKIP_PR_$(sanitize <<<"${{ env.CHANGELOG_BRANCH }}")" "squash"
+          if [[ -n "${CHANGELOG_BRANCH:-}" ]]; then
+            process_pr "${CHANGELOG_BRANCH}" "master" "SKIP_PR_$(sanitize <<<"${CHANGELOG_BRANCH}")" squash
           fi
 
-  release:
-    if: ${{ github.event.inputs.trigger_release == 'true' }}
-    name: Release ${{ matrix.repo }}
+          if [[ ${#MANUAL[@]} -gt 0 ]]; then
+            {
+              echo "### ${REPO_NAME}: PRs waiting for a manual merge"
+              echo "Job \"Wait for PR merges\" holds the release until the release branch PRs are merged; a changelog PR is not awaited."
+              echo
+              echo "| Repository | Branches | PR | Reason |"
+              echo "|---|---|---|---|"
+              printf '%s\n' "${MANUAL[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "${FAILED}"
+
+  wait_merges:
+    # A run that only opens PRs reports right away; tagging or deleting the branch needs the merges first
+    if: ${{ (github.event.inputs.trigger_release == 'true' || github.event.inputs.delete_branch == 'true') && github.event.inputs.dry_run != 'true' }}
+    name: Wait for PR merges
     runs-on: ubuntu-latest
     environment: release
     needs: [ config, create_and_merge_pr ]
+    timeout-minutes: 200
+    env:
+      TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
+      RELEASE_BRANCH: ${{ github.ref_name }}
+      REPOS: ${{ join(fromJson(needs.config.outputs.repos), ' ') }}
+      OWNER: ${{ github.repository_owner }}
+      GITEA_HOST: ${{ secrets.GITEA_HOST }}
+      GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+      WAIT_MINUTES: 180
+    steps:
+      - name: Wait until the release branch is merged into every target branch
+        run: |
+          # Merged means the last seen release tip is in the target's history, or its PR was merged in any style with that tip
+          for REPO in ${REPOS}; do
+            git clone --quiet --bare --filter=tree:0 "https://${GITEA_TOKEN}@${GITEA_HOST}/${OWNER}/${REPO}" "${REPO}.git"
+          done
+
+          # Print the number of the open PR from the release branch to base in a repository, nothing when there is none
+          open_pr_number(){
+            local PAGE=1 PRS NUMBER
+            while :; do
+              PRS=$(curl -fsS --retry 3 --max-time 60 -H "Authorization: token ${GITEA_TOKEN}" \
+                "https://${GITEA_HOST}/api/v1/repos/${OWNER}/$1/pulls?state=open&limit=50&page=${PAGE}") \
+                || { echo "::warning::Failed to list open PRs of $1, the PR link may be missing" >&2; return 0; }
+              # Same-repository PRs only, so a fork with a branch of the same name is not taken
+              NUMBER=$(jq -r --arg H "${RELEASE_BRANCH}" --arg B "$2" \
+                'first(.[] | select(.head.ref == $H and .base.ref == $B and .head.repo_id == .base.repo_id) | .number) // empty' <<< "${PRS}")
+              if [[ -n "${NUMBER}" || $(jq length <<< "${PRS}") -lt 50 ]]; then echo "${NUMBER}"; return 0; fi
+              PAGE=$((PAGE + 1))
+            done
+          }
+
+          # Succeed when the PR was merged with the last seen release tip
+          pr_merged(){
+            curl -fsS --retry 3 --max-time 60 -H "Authorization: token ${GITEA_TOKEN}" "https://${GITEA_HOST}/api/v1/repos/${OWNER}/$1/pulls/$2" \
+              | jq -e --arg T "$3" '.merged == true and ($T == "" or .head.sha == $T)' > /dev/null
+          }
+
+          # Print the merged same-repository PRs of the release branch as JSON lines, from the 500 most recently updated closed PRs
+          merged_prs(){
+            local PAGE PRS
+            for PAGE in {1..10}; do
+              PRS=$(curl -fsS --retry 3 --max-time 60 -H "Authorization: token ${GITEA_TOKEN}" \
+                "https://${GITEA_HOST}/api/v1/repos/${OWNER}/$1/pulls?state=closed&sort=recentupdate&limit=50&page=${PAGE}") \
+                || { echo "::warning::Failed to list closed PRs of $1" >&2; return 0; }
+              jq -c --arg H "${RELEASE_BRANCH}" '.[] | select(.head.ref == $H and .merged == true and .head.repo_id == .base.repo_id)
+                | {base: .base.ref, sha: .head.sha, at: .merged_at}' <<< "${PRS}"
+              [[ $(jq length <<< "${PRS}") -lt 50 ]] && return 0
+            done
+            return 0
+          }
+
+          # True when merging head changes no file in base, as for a skipped empty PR
+          brings_nothing(){
+            local DIR="$1" HEAD="$2" BASE="$3" MERGE_BASE TREE
+            MERGE_BASE=$(git -C "${DIR}" merge-base "${HEAD}" "${BASE}" 2>/dev/null) || return 1
+            TREE=$(git -C "${DIR}" log -1 --format=%T "${HEAD}")
+            [[ "${TREE}" == "$(git -C "${DIR}" log -1 --format=%T "${MERGE_BASE}")" || "${TREE}" == "$(git -C "${DIR}" log -1 --format=%T "${BASE}")" ]]
+          }
+
+          declare -A PR_NUMBERS=() LAST_TIPS=()
+          IFS=, read -ra BRANCHES <<< "${TARGET_BRANCHES}"
+          DEADLINE=$((SECONDS + WAIT_MINUTES * 60))
+          PREVIOUS=""
+          while :; do
+            PENDING=()
+            for REPO in ${REPOS}; do
+              git -C "${REPO}.git" fetch --quiet --prune origin '+refs/heads/*:refs/heads/*' \
+                || echo "::warning::Failed to fetch ${REPO}, using the last known state"
+              TIP=$(git -C "${REPO}.git" rev-parse -q --verify "refs/heads/${RELEASE_BRANCH}" || true)
+              # A manual merge may delete the release branch: its last seen tip still answers the history check
+              if [[ -n "${TIP}" ]]; then LAST_TIPS[${REPO}]="${TIP}"; fi
+              MERGED=""
+              if [[ -z "${LAST_TIPS[${REPO}]:-}" ]]; then
+                # A rerun after the branch was deleted with its merge: the last merged PR of the branch holds its final tip
+                MERGED=$(merged_prs "${REPO}")
+                LAST_TIPS[${REPO}]=$(jq -rs 'sort_by(.at) | last | .sha // empty' <<< "${MERGED}")
+              fi
+              for BASE in "${BRANCHES[@]}"; do
+                KEY="${REPO}:${BASE}"
+                if [[ -n "${LAST_TIPS[${REPO}]:-}" ]] \
+                  && git -C "${REPO}.git" merge-base --is-ancestor "${LAST_TIPS[${REPO}]}" "refs/heads/${BASE}" 2>/dev/null; then continue; fi
+                if [[ -n "${LAST_TIPS[${REPO}]:-}" ]] && brings_nothing "${REPO}.git" "${LAST_TIPS[${REPO}]}" "refs/heads/${BASE}"; then continue; fi
+                # The PR number is kept, so a merge that deletes the release branch is still recognized
+                [[ -n "${PR_NUMBERS[${KEY}]:-}" ]] || PR_NUMBERS[${KEY}]=$(open_pr_number "${REPO}" "${BASE}")
+                if [[ -n "${PR_NUMBERS[${KEY}]}" ]] && pr_merged "${REPO}" "${PR_NUMBERS[${KEY}]}" "${LAST_TIPS[${REPO}]:-}"; then continue; fi
+                # Another PR with the same tip may have been merged, e.g. after the first one was closed
+                if [[ -n "${LAST_TIPS[${REPO}]:-}" ]]; then
+                  [[ -n "${MERGED}" ]] || MERGED=$(merged_prs "${REPO}")
+                  if jq -se --arg B "${BASE}" --arg T "${LAST_TIPS[${REPO}]}" 'any(.[]; .base == $B and .sha == $T)' <<< "${MERGED}" > /dev/null; then continue; fi
+                fi
+                PENDING+=("${KEY}")
+              done
+            done
+
+            if [[ ${#PENDING[@]} -eq 0 ]]; then
+              echo "${RELEASE_BRANCH} is merged into ${TARGET_BRANCHES} in all repositories"
+              break
+            fi
+
+            # Print the list only when it changes to keep the live log small
+            if [[ "${PENDING[*]}" != "${PREVIOUS}" ]]; then
+              LINES=()
+              for ITEM in "${PENDING[@]}"; do
+                if [[ -n "${PR_NUMBERS[${ITEM}]}" ]]; then
+                  URL="https://${GITEA_HOST}/${OWNER}/${ITEM%%:*}/pulls/${PR_NUMBERS[${ITEM}]}"
+                else
+                  URL="https://${GITEA_HOST}/${OWNER}/${ITEM%%:*}/pulls (no open PR)"
+                fi
+                LINES+=("${ITEM%%:*} ${RELEASE_BRANCH} → ${ITEM#*:}: ${URL}")
+              done
+              echo "Waiting for ${#PENDING[@]} merge(s), up to ${WAIT_MINUTES} min in total:"
+              printf '  %s\n' "${LINES[@]}"
+              PREVIOUS="${PENDING[*]}"
+            fi
+
+            if (( SECONDS >= DEADLINE )); then
+              echo "::error::Not merged within ${WAIT_MINUTES} min: ${PENDING[*]}. Merge them and rerun the failed jobs."
+              exit 1
+            fi
+            sleep 30
+          done
+
+  release:
+    if: ${{ github.event.inputs.trigger_release == 'true' && github.event.inputs.dry_run != 'true' }}
+    name: Release ${{ matrix.repo }}
+    runs-on: ubuntu-latest
+    environment: release
+    needs: [ config, wait_merges ]
+    timeout-minutes: 30
     env:
       VERSION: ${{ needs.config.outputs.version }}
       TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
@@ -362,67 +770,18 @@ jobs:
       matrix:
         repo: ${{ fromJson(needs.config.outputs.repos) }}
     steps:
-      - name: Set up Gitea CLI
-        run: |
-          # Pinned tea release, checked against its published sha256 before it gets the Gitea token
-          # renovate: datasource=gitea-releases depName=gitea/tea registryUrl=https://gitea.com extractVersion=^v(?<version>[0-9.]+)$
-          TEA_VERSION=0.16.0
-          # checksum: gitea/tea https://dl.gitea.com/tea/{{version}}/tea-{{version}}-linux-amd64
-          TEA_SHA256=9c142c8a0b31485eea2387031c1c404f12b7141075eb4ffbd7ced49441590636
-          curl -fsSL --max-time 120 "https://dl.gitea.com/tea/${TEA_VERSION}/tea-${TEA_VERSION}-linux-amd64" -o "${RUNNER_TEMP}/tea"
-          echo "${TEA_SHA256}  ${RUNNER_TEMP}/tea" | sha256sum -c -
-          sudo install -m 0755 "${RUNNER_TEMP}/tea" /usr/bin/tea
-          tea login add --url ${{ secrets.GITEA_HOST }} --token ${{ secrets.GITEA_TOKEN }}
-
-      - name: Wait for all PR merges across repositories
-        env:
-          REPOS: ${{ join(fromJson(needs.config.outputs.repos), ' ') }}
-        run: |
-          echo "Waiting for PR merges in all repositories..."
-
-          sanitize(){ sed -E 's/[^[:alnum:]_]+/_/g;s/^[0-9]/_&/;s/.*/\U&/'; }
-          IFS=, read -ra BRANCHES <<<"${TARGET_BRANCHES}"
-          for BASE in "${BRANCHES[@]}"; do
-            FLAG="SKIP_PR_$(sanitize <<<"$BASE")"
-            [[ "${!FLAG}" == "true" ]] && { echo "↷ Skip ${{ github.ref_name }} → ${BASE} (${FLAG}=true)"; continue; }
-            BASE_BRANCHES+=("${BASE}")
-          done
-          
-          PREVIOUS_STATUS=""
-          while :; do
-            MERGED=0
-            STATUS=""
-            TOTAL=$(( $(set -- ${REPOS}; echo $#) * ${#BASE_BRANCHES[@]} ))
-            for REPO in ${REPOS}; do
-              STATUS+="├ ${REPO}"$'\n'
-              for BASE in "${BASE_BRANCHES[@]}"; do
-                PR_JSON=$(tea pr list --login ${{ secrets.GITEA_HOST }} --repo ${{ github.repository_owner }}/${REPO} \
-                  --state all --fields head,base,state,url --output json \
-                  | jq -c --arg head "${{ github.ref_name }}" --arg base "${BASE}" \
-                  '[.[]|select(.head==$head and .base==$base)] | if length>0 then .[0] else {state: "not_found", url: ""} end')
-                PR_STATE=$(echo "${PR_JSON}" | jq -r '.state')
-
-                [[ "${PR_STATE}" == merged || "${PR_STATE}" == "closed" ]] && { MERGED=$((MERGED + 1)); STATUS+="│  ├ ${BASE} ✅ ${PR_STATE}"$'\n'; } || STATUS+="│  ├ ${BASE} ❌ ${PR_STATE}"$'\n'
-                [ "${PR_STATE}" = "not_found" ] && TOTAL=$(( TOTAL - 1 ));
-              done
-            done
-
-            # Print the status only when it changes to keep the live log small
-            if [[ "${STATUS}" != "${PREVIOUS_STATUS}" ]]; then
-              printf '%s' "${STATUS}"
-              echo "${MERGED}/${TOTAL} PR(s) merged"
-              printf '%.0s-' {1..48}; echo
-              PREVIOUS_STATUS="${STATUS}"
-            fi
-
-            [ "${MERGED}" -eq "${TOTAL}" ] && break
-            sleep 5
-          done
-
       - name: Checkout repository ${{ matrix.repo }}
+        env:
+          GITEA_HOST: ${{ secrets.GITEA_HOST }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          REPO_NAME: ${{ matrix.repo }}
         run: |
-          git clone https://${{ secrets.GITEA_TOKEN }}@${{ secrets.GITEA_HOST }}/${{ github.repository_owner }}/${{ matrix.repo }}
-          cd ${{ matrix.repo }}
+          # Tags go on master; only DocSpace needs a work tree, for its submodule update
+          if [[ "${REPO_NAME}" == "DocSpace" ]]; then
+            git clone --quiet --branch master "https://${GITEA_TOKEN}@${GITEA_HOST}/${{ github.repository_owner }}/${REPO_NAME}"
+          else
+            git clone --quiet --branch master --filter=blob:none --no-checkout "https://${GITEA_TOKEN}@${GITEA_HOST}/${{ github.repository_owner }}/${REPO_NAME}"
+          fi
 
       - name: Update submodules (DocSpace only)
         if: ${{ matrix.repo == 'DocSpace' }}
@@ -452,7 +811,11 @@ jobs:
             git tag ${TAG_NAME} -m "${TAG_NAME}"
             git push origin ${TAG_NAME}
           fi
-        
+
+      - name: Remove the clone holding the Gitea token
+        # The token sits in the clone's git config, the third-party release action must not see it
+        run: rm -rf "${{ matrix.repo }}"
+
       - name: Create Release (DocSpace only)
         if: ${{ matrix.repo == 'DocSpace' }}
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
@@ -468,8 +831,10 @@ jobs:
     name: Notify Release
     runs-on: ubuntu-latest
     environment: release
-    needs: [ config, release, trigger_docker_release, trigger_packages_release ]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.trigger_notify == 'true' }}
+    # A failed build check or merge wait skips the jobs after it instead of failing them, so they are listed here themselves
+    needs: [ config, preflight, create_and_merge_pr, wait_merges, release, trigger_docker_release, trigger_packages_release ]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.trigger_notify == 'true' && github.event.inputs.dry_run != 'true' }}
+    timeout-minutes: 5
     env:
       GH_TOKEN: ${{ secrets.GH_TOKEN }}
       TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
@@ -496,7 +861,10 @@ jobs:
           if ${{ github.event.inputs.trigger_docker_release == 'true' }} || ${{ github.event.inputs.trigger_packages_release == 'true' }}; then
             MESSAGE+=$'\n'$'\n''Releases: '
             if ${{ github.event.inputs.trigger_docker_release == 'true' }}; then
-              MESSAGE+='[Docker](${{ github.server_url }}/${{ github.repository }}-buildtools/actions/runs/${{ env.DOCKER_RUN_ID }}) | '
+              # Without a run id (not found after dispatch) link the workflow's run list
+              DOCKER_URL="${{ github.server_url }}/${{ github.repository }}-buildtools/actions/${DOCKER_RUN_ID:+runs/${DOCKER_RUN_ID}}"
+              [[ -n "${DOCKER_RUN_ID}" ]] || DOCKER_URL+="workflows/release-docker.yaml"
+              MESSAGE+="[Docker](${DOCKER_URL}) | "
             fi
             if ${{ github.event.inputs.trigger_packages_release == 'true' }}; then
               MESSAGE+='[DEB](${{ secrets.JENKINS_URL }}/job/production.deb.publish/${{ env.DEB_BUILD_NUMBER }}) | '
@@ -511,7 +879,8 @@ jobs:
             -H "Content-Type: application/json" -d "${JSON_PAYLOAD}")
           echo "${TEAM_CHAT_RESPONSE}" | jq -e '.ok' > /dev/null || { echo "::error:: Error sending to TEAM CHAT - $(echo "${TEAM_CHAT_RESPONSE}" | jq -r '.description')" >&2; exit 1; }
 
-          if [[ "${{ github.event.inputs.trigger_release }}" == "true" && "${{ github.event.inputs.trigger_docker_release }}" == "true" && "${{ github.event.inputs.trigger_packages_release }}" == "true" ]]; then
+          # Announce only what really went out: tags, Docker and packages all succeeded in this run
+          if ${{ needs.release.result == 'success' && needs.trigger_docker_release.result == 'success' && needs.trigger_packages_release.result == 'success' }}; then
             RELEASE_NOTIFICATION_CHAT_RESPONSE=$(curl -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_TOKEN }}/sendMessage" \
               -d chat_id=${{ secrets.TELEGRAM_RELEASE_NOTIFICATION_CHAT_ID }} -d parse_mode=Markdown \
               -d "text=ONLYOFFICE Apps [${{ env.VERSION }}](${{ github.server_url }}/${{ github.repository }}/blob/master/CHANGELOG.md) for Docker, Linux and Windows has been released")
@@ -520,10 +889,11 @@ jobs:
 
   delete-branch:
     name: Delete release branch
-    needs: [ config, release, notify ]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.delete_branch == 'true' }}
+    needs: [ config, preflight, create_and_merge_pr, wait_merges, release, notify ]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.event.inputs.delete_branch == 'true' && github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     environment: release
+    timeout-minutes: 10
     strategy:
       # A failed deletion must not cancel the other repositories while their protection rules are removed
       fail-fast: false
@@ -533,19 +903,49 @@ jobs:
       - name: Delete release branch
         env:
           BRANCH: ${{ github.ref_name }}
+          TARGET_BRANCHES: ${{ needs.config.outputs.target_branches }}
         run: |
           API_BASE="https://${{ secrets.GITEA_HOST }}/api/v1/repos/${{ github.repository_owner }}/${{ matrix.repo }}"
           AUTH_HEADER="Authorization: token ${{ secrets.GITEA_TOKEN }}"
           urlencode() { python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$1"; }
 
-          PROTECTIONS=$(curl -sf -H "${AUTH_HEADER}" "${API_BASE}/branch_protections" || echo "[]")
+          # Never delete a branch whose commits did not reach every target branch, e.g. pushed after the merge wait
+          git clone --quiet --bare --filter=tree:0 "https://${{ secrets.GITEA_TOKEN }}@${{ secrets.GITEA_HOST }}/${{ github.repository_owner }}/${{ matrix.repo }}" repo.git
+          TIP=$(git -C repo.git rev-parse -q --verify "refs/heads/${BRANCH}" || true)
+          IFS=, read -ra TARGETS <<< "${TARGET_BRANCHES}"
+          for TARGET in "${TARGETS[@]}"; do
+            [[ -z "${TIP}" ]] && break
+            git -C repo.git merge-base --is-ancestor "${TIP}" "refs/heads/${TARGET}" && continue
+            # Only merge commits without file changes (the empty PR was skipped): nothing is lost with the branch
+            MERGE_BASE=$(git -C repo.git merge-base "${TIP}" "refs/heads/${TARGET}" 2>/dev/null || true)
+            TREE=$(git -C repo.git log -1 --format=%T "${TIP}")
+            if [[ -n "${MERGE_BASE}" ]] && [[ "${TREE}" == "$(git -C repo.git log -1 --format=%T "${MERGE_BASE}")" \
+              || "${TREE}" == "$(git -C repo.git log -1 --format=%T "refs/heads/${TARGET}")" ]]; then
+              continue
+            fi
+            # A squash or rebase merge leaves the tip outside the target's history; a merged PR with this tip counts
+            MERGED_PR=false
+            for PAGE in {1..10}; do
+              PRS=$(curl -fsS --max-time 60 -H "${AUTH_HEADER}" "${API_BASE}/pulls?state=closed&sort=recentupdate&limit=50&page=${PAGE}") || break
+              if jq -e --arg H "${BRANCH}" --arg B "${TARGET}" --arg T "${TIP}" \
+                'any(.[]; .head.ref == $H and .base.ref == $B and .merged == true and .head.sha == $T)' <<< "${PRS}" > /dev/null; then
+                MERGED_PR=true; break
+              fi
+              [[ $(jq length <<< "${PRS}") -lt 50 ]] && break
+            done
+            [[ "${MERGED_PR}" == true ]] && continue
+            echo "::error:: '${BRANCH}' has commits not merged into '${TARGET}' in ${{ matrix.repo }}, the branch is kept" >&2
+            exit 1
+          done
+
+          PROTECTIONS=$(curl -sf --max-time 30 -H "${AUTH_HEADER}" "${API_BASE}/branch_protections" || echo "[]")
           SAVED=()
           # Put the removed protection rules back however the step ends, a failed restore fails the job
           restore_protections() {
             local STATUS=$? CONFIG RULE
             for CONFIG in "${SAVED[@]}"; do
               RULE=$(jq -r '.rule_name // .branch_name' <<< "${CONFIG}")
-              if curl -sf -X POST -H "${AUTH_HEADER}" -H "Content-Type: application/json" -d "${CONFIG}" "${API_BASE}/branch_protections" -o /dev/null; then
+              if curl -sf --max-time 30 -X POST -H "${AUTH_HEADER}" -H "Content-Type: application/json" -d "${CONFIG}" "${API_BASE}/branch_protections" -o /dev/null; then
                 echo "Restored protection rule: '${RULE}'"
               else
                 echo "::error:: Failed to restore protection rule: '${RULE}'" >&2
@@ -563,7 +963,7 @@ jobs:
                 echo "::warning:: Could not extract config for rule '${RULE}', skipping" >&2
                 continue
               fi
-              if curl -sf -X DELETE -H "${AUTH_HEADER}" "${API_BASE}/branch_protections/$(urlencode "${RULE}")" -o /dev/null; then
+              if curl -sf --max-time 30 -X DELETE -H "${AUTH_HEADER}" "${API_BASE}/branch_protections/$(urlencode "${RULE}")" -o /dev/null; then
                 SAVED+=("${CONFIG}")
                 echo "Temporarily removed protection rule: '${RULE}'"
               else
@@ -573,8 +973,14 @@ jobs:
           done < <(jq -r '.[] | (.rule_name // .branch_name)' <<< "${PROTECTIONS}")
 
           BRANCH_URL="${API_BASE}/branches/$(urlencode "${BRANCH}")"
-          if curl -sf -H "${AUTH_HEADER}" "${BRANCH_URL}" -o /dev/null; then
-            HTTP_CODE=$(curl -s -w "%{http_code}" -o /tmp/delete_branch.json -X DELETE -H "${AUTH_HEADER}" "${BRANCH_URL}")
+          CURRENT_TIP=$(curl -sf --max-time 30 -H "${AUTH_HEADER}" "${BRANCH_URL}" | jq -r '.commit.id // empty' || true)
+          # A push after the merge check above would be lost with the branch
+          if [[ -n "${CURRENT_TIP}" && -n "${TIP}" && "${CURRENT_TIP}" != "${TIP}" ]]; then
+            echo "::error:: '${BRANCH}' moved after the merge check in ${{ matrix.repo }}, the branch is kept" >&2
+            exit 1
+          fi
+          if [[ -n "${CURRENT_TIP}" ]]; then
+            HTTP_CODE=$(curl -s --max-time 30 -w "%{http_code}" -o /tmp/delete_branch.json -X DELETE -H "${AUTH_HEADER}" "${BRANCH_URL}")
             if [ "${HTTP_CODE}" = "204" ]; then
               echo "Branch '${BRANCH}' successfully deleted in ${{ matrix.repo }}."
             else
