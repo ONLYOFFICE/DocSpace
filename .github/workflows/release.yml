@@ -196,7 +196,14 @@ jobs:
           JENKINS_TOKEN: ${{ secrets.JENKINS_TOKEN }}
           PACKAGE_BUILD_NUMBERS: ${{ github.event.inputs.package_build_numbers }}
         run: |
-          # Every build to publish must exist, have succeeded and come from the release branch
+          # Print the kept appserver.<type> builds newer than the given number, as the publish jobs take the newest kept build; builds holds only the newest 100
+          newer_kept(){
+            local JSON
+            JSON=$(curl -fgsS --max-time 60 --retry 3 -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.$1/api/json?tree=allBuilds[number,keepLog]") || return 1
+            jq -r --argjson num "$2" '[.allBuilds[]? | select(.keepLog == true and .number > $num) | .number] | join(" ")' <<< "${JSON}"
+          }
+
+          # Every build to publish must exist, have succeeded, come from the release branch and be the newest kept one
           IFS='/' read -r -a PARTS <<< "${PACKAGE_BUILD_NUMBERS}"
           TYPES=(deb rpm exe)
           FAILED=0
@@ -233,6 +240,11 @@ jobs:
               echo "[${TYPE}] ${JOB}: Docs custom links: $(jq -r '[.actions[]?.parameters[]? | select(.name == "DOCUMENT_SERVER_CUSTOM_LINK") | .value | strings][0] // ""' "${RUNNER_TEMP}/build.json")"
             elif [[ "${TYPE}" == exe && -z "${DOCS_MODE}" ]]; then
               echo "::warning::[${TYPE}] ${JOB} has no DOCUMENT_SERVER_VERSION, its bundled Docs are not checked"
+            fi
+            if ! NEWER=$(newer_kept "${TYPE}" "${BUILD_NUM}"); then
+              echo "::error::[${TYPE}] Kept builds of appserver.${TYPE} could not be read"; FAILED=1
+            elif [[ -n "${NEWER}" ]]; then
+              echo "::error::[${TYPE}] appserver.${TYPE} has kept builds newer than #${BUILD_NUM} (${NEWER}), its publish would take the newest of them: remove their keep"; FAILED=1
             fi
           done
           exit "${FAILED}"
@@ -320,6 +332,13 @@ jobs:
             return 1
           }
 
+          # Print the kept appserver.<type> builds newer than the given number, as the publish jobs take the newest kept build; builds holds only the newest 100
+          newer_kept(){
+            local JSON
+            JSON=$(curl -fgsS --max-time 60 --retry 3 -u "${JENKINS_TOKEN}" "${JENKINS_URL}/job/appserver.$1/api/json?tree=allBuilds[number,keepLog]") || return 1
+            jq -r --argjson num "$2" '[.allBuilds[]? | select(.keepLog == true and .number > $num) | .number] | join(" ")' <<< "${JSON}"
+          }
+
           declare -A NUM; IFS='/' read -r -a PARTS <<< "${PACKAGE_BUILD_NUMBERS}"; NUM=([deb]="${PARTS[0]}" [rpm]="${PARTS[1]}" [exe]="${PARTS[2]}")
           FAILED=0
 
@@ -340,6 +359,12 @@ jobs:
             if [[ "${KEEP}" != true ]]; then
               # Every publish job takes the newest kept build, so an unkept build would publish an older one
               echo "::error::[${TYPE}] appserver.${TYPE} #${BUILD_NUM} could not be kept, its publish is not started"; FAILED=1; continue
+            fi
+            # Checked again here, as a build may have been kept while the PRs were merged
+            if ! NEWER=$(newer_kept "${TYPE}" "${BUILD_NUM}"); then
+              echo "::error::[${TYPE}] Kept builds of appserver.${TYPE} could not be read, its publish is not started"; FAILED=1; continue
+            elif [[ -n "${NEWER}" ]]; then
+              echo "::error::[${TYPE}] appserver.${TYPE} has kept builds newer than #${BUILD_NUM} (${NEWER}), its publish is not started: remove their keep and start ${PUBLISH_JOB} by hand"; FAILED=1; continue
             fi
             # The description only labels the build, it does not choose what is published
             curl -fsS --max-time 60 -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${BUILD_URL}/submitDescription" -o /dev/null \
