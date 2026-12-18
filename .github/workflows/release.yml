@@ -337,11 +337,9 @@ jobs:
               curl -fsS --max-time 60 -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${BUILD_URL}/toggleLogKeep" -o /dev/null || true
             fi
             KEEP=$(curl -fsS --max-time 60 --retry 3 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json?tree=keepLog" | jq -r '.keepLog') || KEEP=""
-            if [[ "${KEEP}" != true && "${TYPE}" != exe ]]; then
-              # The deb/rpm publish jobs take the newest kept build, so an unkept build would publish an older one
+            if [[ "${KEEP}" != true ]]; then
+              # Every publish job takes the newest kept build, so an unkept build would publish an older one
               echo "::error::[${TYPE}] appserver.${TYPE} #${BUILD_NUM} could not be kept, its publish is not started"; FAILED=1; continue
-            elif [[ "${KEEP}" != true ]]; then
-              echo "::warning::[${TYPE}] appserver.${TYPE} #${BUILD_NUM} could not be kept"
             fi
             # The description only labels the build, it does not choose what is published
             curl -fsS --max-time 60 -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${BUILD_URL}/submitDescription" -o /dev/null \
