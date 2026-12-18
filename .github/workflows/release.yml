@@ -214,15 +214,26 @@ jobs:
             if [[ "${RESULT}" != SUCCESS ]]; then
               echo "::error::[${TYPE}] ${JOB} is ${RESULT}, not SUCCESS"; FAILED=1; continue
             fi
-            # deb/rpm name them BRANCH_*, exe *_GIT_BRANCH, all with a bare name; a hand-typed origin/ or refs/heads/ prefix is dropped
-            BRANCHES=$(jq -r '[.actions[]?.parameters[]? | select(.name | test("BRANCH")) | .value | strings | gsub("^\\s+|\\s+$"; "") | sub("^(origin|refs/heads)/"; "")]
+            # Only the source branches count: deb/rpm name them BRANCH_*, exe *_GIT_BRANCH, so DOCUMENT_SERVER_4TESTING_BRANCH is skipped; a hand-typed origin/ or refs/heads/ prefix is dropped
+            BRANCHES=$(jq -r '[.actions[]?.parameters[]? | select(.name | test("^BRANCH_|_GIT_BRANCH$")) | .value | strings | gsub("^\\s+|\\s+$"; "") | sub("^(origin|refs/heads)/"; "")]
               | unique | join(" ")' "${RUNNER_TEMP}/build.json")
+            # A renamed parameter must not let a build of an unknown branch through
             if [[ -z "${BRANCHES}" ]]; then
-              echo "::warning::[${TYPE}] ${JOB} has no branch parameters, its source branch is not checked"
+              echo "::error::[${TYPE}] ${JOB} has no source branch parameters (BRANCH_* or *_GIT_BRANCH)"; FAILED=1; continue
             elif [[ "${BRANCHES}" != "${RELEASE_BRANCH}" ]]; then
               echo "::error::[${TYPE}] ${JOB} was built from ${BRANCHES}, not ${RELEASE_BRANCH}"; FAILED=1; continue
             fi
-            echo "[${TYPE}] ${JOB}: SUCCESS from ${RELEASE_BRANCH}"
+            DOCS_MODE=$(jq -r '[.actions[]?.parameters[]? | select(.name == "DOCUMENT_SERVER_VERSION") | .value | strings][0] // empty' "${RUNNER_TEMP}/build.json")
+            echo "[${TYPE}] ${JOB}: SUCCESS from ${RELEASE_BRANCH}${DOCS_MODE:+, Docs ${DOCS_MODE}}"
+            # The bundled Docs may be a test build on purpose, so the releaser is told and decides
+            if [[ "${DOCS_MODE}" == latest-4testing ]]; then
+              echo "::warning::[${TYPE}] ${JOB} bundles Docs latest-4testing, the newest Docs test build"
+            # Custom links can point at any Docs build, so the releaser has to see them
+            elif [[ "${DOCS_MODE}" == custom ]]; then
+              echo "[${TYPE}] ${JOB}: Docs custom links: $(jq -r '[.actions[]?.parameters[]? | select(.name == "DOCUMENT_SERVER_CUSTOM_LINK") | .value | strings][0] // ""' "${RUNNER_TEMP}/build.json")"
+            elif [[ "${TYPE}" == exe && -z "${DOCS_MODE}" ]]; then
+              echo "::warning::[${TYPE}] ${JOB} has no DOCUMENT_SERVER_VERSION, its bundled Docs are not checked"
+            fi
           done
           exit "${FAILED}"
 
@@ -320,13 +331,21 @@ jobs:
 
             BUILD_URL="${JENKINS_URL}/job/appserver.${TYPE}/${BUILD_NUM}"
             # toggleLogKeep flips the flag: call it only on a build read as not kept, never after a failed read
-            KEEP=$(curl -fsS --max-time 60 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json" | jq -r '.keepLog') || KEEP=""
+            KEEP=$(curl -fsS --max-time 60 --retry 3 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json?tree=keepLog" | jq -r '.keepLog') || KEEP=""
             if [[ "${KEEP}" == false ]]; then
-              curl -fsS --max-time 60 -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${BUILD_URL}/toggleLogKeep" -o /dev/null
+              # A failed request must not end the step under bash -e, the read below decides
+              curl -fsS --max-time 60 -X POST -H "Content-Length: 0" -u "${JENKINS_TOKEN}" "${BUILD_URL}/toggleLogKeep" -o /dev/null || true
             fi
-            [[ $(jq -r '.keepLog' <<< "$(curl -fsS --max-time 60 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json")") == true ]] || echo "::error:: [${TYPE}] LogKeep not applied"
-            curl -fsS --max-time 60 -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${BUILD_URL}/submitDescription" -o /dev/null
-            [[ $(jq -r '.description' <<< "$(curl -fsS --max-time 60 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json")") != "" ]] || echo "::error:: [${TYPE}] Description not set"
+            KEEP=$(curl -fsS --max-time 60 --retry 3 -u "${JENKINS_TOKEN}" "${BUILD_URL}/api/json?tree=keepLog" | jq -r '.keepLog') || KEEP=""
+            if [[ "${KEEP}" != true && "${TYPE}" != exe ]]; then
+              # The deb/rpm publish jobs take the newest kept build, so an unkept build would publish an older one
+              echo "::error::[${TYPE}] appserver.${TYPE} #${BUILD_NUM} could not be kept, its publish is not started"; FAILED=1; continue
+            elif [[ "${KEEP}" != true ]]; then
+              echo "::warning::[${TYPE}] appserver.${TYPE} #${BUILD_NUM} could not be kept"
+            fi
+            # The description only labels the build, it does not choose what is published
+            curl -fsS --max-time 60 -X POST -u "${JENKINS_TOKEN}" -d "description=${VERSION}.${BUILD_NUM}" "${BUILD_URL}/submitDescription" -o /dev/null \
+              || echo "::warning::[${TYPE}] Description of appserver.${TYPE} #${BUILD_NUM} not set"
 
             if PUBLISH_BUILD_NUMBER=$(trigger_build "${JENKINS_URL}/job/${PUBLISH_JOB}/$([ "${TYPE}" = "exe" ] && echo "build" || echo "buildWithParameters")"); then
               echo "[${TYPE}] Build #${PUBLISH_BUILD_NUMBER} started"
